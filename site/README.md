@@ -1,6 +1,6 @@
 # Wardell handbook
 
-From the Wardell checkout, run `npm ci` and `npm run build` first. Then run `npm ci --prefix site` and `npm start --prefix site`. Visit the printed loopback address. The preview uses Wardell itself and serves only the generated files from `site/dist`.
+From the Wardell checkout, run `npm ci --prefix site` and `npm start --prefix site`. Visit the printed loopback address. The preview uses Wardell itself and serves only the generated files from `site/dist`.
 
 Use `npm run build --prefix site` for static HTML. The renderer reads trusted repository Markdown. Keep the ordered guide list and text alternatives in `guides.mamba`. Pair each guide ID with a worked visual example in `illustrations.mamba`. Wide and compact layouts share the same labels. Source links point to escaped code listings. The npm package does not include the site or its renderer.
 

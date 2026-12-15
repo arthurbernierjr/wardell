@@ -1,6 +1,6 @@
 # Exercise the generated handbook through Wardell. Inspect actual DOM targets
 # and both navigation layouts, including source pages that have no diagram.
-grab {application} from '../dist/index'
+grab {application} from '@codecomeup/wardell'
 grab {join} from 'node:path'
 grab fs from 'node:fs'
 grab assert from 'node:assert/strict'

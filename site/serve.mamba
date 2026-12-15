@@ -1,5 +1,5 @@
 # Preview only the generated handbook through the framework it documents.
-grab {application} from '../dist/index'
+grab {application} from '@codecomeup/wardell'
 grab {join} from 'node:path'
 app = application port: Number(process.env.PORT orElse 0)
 app.get '/', (ctx) -> ctx.response.redirect '/index.html'

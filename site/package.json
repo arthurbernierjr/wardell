@@ -10,5 +10,9 @@
   "devDependencies": {
     "marked": "15.0.12",
     "playwright": "1.65.2"
+  },
+  "dependencies": {
+    "@codecomeup/wardell": "2.0.3",
+    "mambascript": "2.0.3"
   }
 }

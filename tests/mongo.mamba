@@ -1,0 +1,128 @@
+# Exercise real MongoDB writes and indexes in a private, disposable database.
+# Never read a developer's MONGO_URI. Only the spawned child supplies the URI.
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab {mkdtempSync, rmSync} from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {MongoClient} from 'mongodb'
+grab {withMongo} from './cafe/mongo'
+grab {application} from '@codecomeup/wardell'
+grab {mongo} from '@codecomeup/wardell/data'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab Order from '../spec/goat-cafe/models/Order.mamba'
+grab {exercise, verifyRestart} from './persistence'
+
+# Look directly at the physical indexes and stored document types. A broken
+# adapter that used process-local maps could otherwise appear to work.
+inspect = (db) ->
+  indexes = waitForIt db.collection('wardell_Order').indexes()
+  unique = indexes.find (entry) -> entry.unique and entry.key.user is 1
+  assert.deepEqual unique.partialFilterExpression, {isPaid: no}
+  history = indexes.find (entry) -> entry.key.updatedAt is -1
+  assert.deepEqual Object.entries(history.key), [['user', 1], ['isPaid', 1], ['updatedAt', -1], ['_id', -1]]
+  dish = waitForIt db.collection('wardell_Item').findOne name: 'Hamburger'
+  assert.match dish._id, /^[a-f0-9]{24}$/
+  assert.equal dish.priceCents, 595
+  assert.equal dish.price, missing
+  assert.equal typeof dish.createdAt, 'string'
+  present 'PASS MongoDB · physical indexes, canonical IDs and integer prices'
+
+# Count actual MongoDB find commands on the freshly spawned test database.
+# Profiling is confined to these menu reads and always disabled before writes.
+measure = (app, db) ->
+  items = app.collection Item
+  categories = app.collection Category
+  waitForIt db.command profile: 2
+  attempt
+    single = waitForIt items.withRelation('category').findOne name: 'Hamburger'
+    assert.equal single.category.name, 'Sandwiches'
+    assert.equal single.price(), 5.95
+    menu = waitForIt items.withRelation('category').ascending 'name'
+    assert.equal menu.length, 22
+    assert.equal (make Set _.map(menu, (item) -> item.category._id)).size, 7
+    groups = waitForIt categories.withRelation('items').select('name', 'items.name').ascending 'sortOrder'
+    assert.equal groups.length, 7
+    assert.equal groups[0].name, 'Sandwiches'
+    assert.deepEqual _.pluck(groups[0].items, 'name').sort(), ['Hamburger', 'Hot Dog', 'Turkey Sandwich']
+    assert.deepEqual Object.keys(groups[0].items[0]), ['name']
+    result = waitForIt items.withRelation('category').where(name: 'absent').all()
+    assert.deepEqual result, []
+    nested = categories.withRelation('items', 'items.category').select 'items.category.name'
+    first = waitForIt nested.find single.category._id
+    assert.equal first.items[0].category.name, 'Sandwiches'
+    # A public shape that omits the relation must not trigger an unused read.
+    title = waitForIt items.withRelation('category').select('name').find single._id
+    assert.deepEqual title, {name: 'Hamburger'}
+  regardless
+    waitForIt db.command profile: 0
+  entries = waitForIt db.collection('system.profile').find({'command.find': {$in: ['wardell_Item', 'wardell_Category']}}).toArray()
+  commands = _.pluck entries, 'command'
+  item = 'wardell_Item'
+  group = 'wardell_Category'
+  assert.deepEqual _.pluck(commands, 'find'), [item, group, item, group, group, item, item, group, item, group, item]
+  assert.equal commands[1].filter._id.$in.length, 1
+  assert.equal commands[3].filter._id.$in.length, 7
+  assert.equal commands[5].filter.category.$in.length, 7
+  assert.deepEqual commands[10].projection, {_id: 0, name: 1}
+  assert.deepEqual commands[4].projection, {_id: 1, name: 1}
+  assert.deepEqual commands[5].projection, {_id: 0, category: 1, name: 1}
+  present 'PASS MongoDB · two finds for one or 22 dishes, two for inverse, one for empty, three for nested and server-side field selection'
+
+# Run the same consumer file that npm test runs on memory. Check the store
+# marker so an omitted CLI argument cannot silently rerun the memory tests.
+cafeTests = (uri) ->
+  port = (make URL uri).port
+  compiler = join __dirname, '../node_modules/.bin/mamba'
+  file = join __dirname, '../spec/goat-cafe/tests/cafe.spec.mamba'
+  args = [compiler, '--strict', file, '--', "--cafe-test-port=#{port}"]
+  output = execFileSync process.execPath, args, {encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'inherit']}
+  process.stdout.write output
+  assert.ok output.includes 'Goat Cafe client suite on disposable MongoDB'
+  present 'PASS MongoDB · Goat Cafe testing client with a separate database per app'
+
+# A conflicting index must leave startup retryable and release the failed pool.
+check = (uri) ->
+  cafeTests uri
+  database = mongo uri
+  # Recreate the app against the same database descriptor to check persistence.
+  build = -> application {database, models: [User, Category, Item, Order]}
+  left = build()
+  right = build()
+  inspector = make MongoClient uri
+  attempt
+    waitForIt inspector.connect()
+    unacknowledged = application database: mongo(uri + '?w=0'), models: [User]
+    waitForIt assert.rejects unacknowledged.start(), /acknowledged/
+    assert.equal unacknowledged.status(), 'idle'
+    db = inspector.db()
+    table = db.collection 'wardell_User'
+    waitForIt table.createIndex {email: 1}
+    waitForIt assert.rejects left.start(), (issue) -> issue.code in [85, 86]
+    assert.equal left.status(), 'idle'
+    waitForIt assert.rejects left.collection(User).all(), /Connect/
+    waitForIt table.dropIndex 'email_1'
+    present 'PASS MongoDB · index conflict prevented startup, pool released'
+    waitForIt exercise left, right, 'MongoDB', (app) ->
+      waitForIt inspect db
+      waitForIt measure app, db
+  regardless
+    waitForIt Promise.all [left.stop(), right.stop(), inspector.close()]
+
+# Verify that reopening the Mongo store recovers the previous application's records.
+restart = (uri) -> verifyRestart {MONGO_URI: uri}, 'MongoDB'
+
+# Isolate test files and wait for mongod to exit before removing its directory.
+run = ->
+  assert.throws (-> mongo 'mongodb://localhost'), /database name/
+  executable = process.env.WARDELL_MONGOD
+  panic make Error 'Set WARDELL_MONGOD to a local mongod executable' unless executable
+  base = mkdtempSync join(tmpdir(), 'wardell-database-')
+  attempt
+    waitForIt withMongo base, executable, check, restart
+  regardless
+    rmSync base, recursive: yes, force: yes
+
+run()

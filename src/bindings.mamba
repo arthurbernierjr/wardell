@@ -1,0 +1,36 @@
+# Route static model calls to the application that owns the current async task.
+# No mutable connection or records ever live on the blueprint itself.
+grab {AsyncLocalStorage} from 'node:async_hooks'
+scope = make AsyncLocalStorage()
+
+# Outside HTTP, use app.run -> Item.find id or app.collection(Item).find id.
+collectionFor = (owner) ->
+  lookup = current()?.collection
+  panic make Error 'Use app.run or app.collection outside a request' unless lookup
+  lookup owner
+
+# Build an isolated set of collections for each application. Even a nested
+# request to a database-free app must not inherit the calling app's storage.
+bindings = (owners, database, rule) ->
+  tables = make Map()
+  if database isnt missing
+    unless database and typeof database.bindModels is 'function'
+      panic make TypeError 'Expected a Wardell database adapter'
+    store = database.bindModels owners, rule
+    if store areYouA Map
+      tables = store
+    otherwise
+      tables = store.tables
+      connection = store
+  # Resolve app.collection(Item) locally so an unregistered model fails immediately.
+  collection = (owner) ->
+    panic make Error 'No collection for this model in this application' unless tables.has owner
+    tables.get owner
+  # One fresh state per invocation keeps authentication proof request-local.
+  run = (work) -> scope.run {collection, ticket: connection?.ticket}, work
+  {collection, run, connection}
+
+# Read only the current async scope. Outside app.run there may be no binding.
+current = -> scope.getStore()
+
+share {bindings, collectionFor, current}

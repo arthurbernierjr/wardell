@@ -1,0 +1,206 @@
+# Real loopback HTTP tests against the compiled public package. No fixture app
+# or installed database is required for this suite.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab express from 'express'
+grab {application, reply, problem} from '@codecomeup/wardell'
+
+# Open an ephemeral server per test and register teardown before any assertion.
+serve = (t, app) ->
+  t.after -> app.stop()
+  address = waitForIt app.start()
+  assert.equal address.address, '127.0.0.1'
+  "http://127.0.0.1:#{address.port}"
+
+# Read a JSON response and check that Express version headers stay off.
+read = (base, path, status = 200, options = {}) ->
+  response = waitForIt fetch base + path, options
+  assert.equal response.status, status, path
+  assert.equal response.headers.has('x-powered-by'), no
+  response.json()
+
+# Defer a promise without relying on a fixed delay to coordinate requests.
+gate = ->
+  release = nothing
+  promise = make Promise (resolve) -> release = resolve
+  # Release the held request after checking listener behavior.
+  open = -> release()
+  {open, promise}
+
+# Check the public configuration boundary before binding.
+test 'invalid configuration fails early', ->
+  forEvery port in [-1, 3.5, '20', 65536]
+    assert.throws (-> application {port}), RangeError
+  assert.throws (-> application host: ''), TypeError
+  assert.throws (-> application shutdownMs: 0), RangeError
+  assert.throws (-> application readyTimeoutMs: 0), RangeError
+  assert.throws (-> application ready: yes), TypeError
+  assert.throws (-> application().get '/', 42), TypeError
+  assert.throws (-> problem 200, 'bad'), RangeError
+  assert.throws (-> problem 409, 42), TypeError
+  assert.throws (-> reply 600, 'bad'), RangeError
+
+# Establish the welcome response, JSON scalars and explicit status behavior.
+test 'return values and explicit replies become distinct JSON responses', (t) ->
+  app = application()
+  app.get '/', -> message: 'Welcome to Goat Cafe'
+  app.get '/null', -> nothing
+  app.get '/no', -> no
+  app.get '/empty', -> missing
+  app.get '/later', -> waitForIt Promise.resolve reply 202, 'queued'
+  app.get '/data', -> status: 409, body: 'ordinary data'
+  app.get '/manual', (ctx) -> ctx.response.status(201).json 'manual'
+  base = waitForIt serve t, app
+  assert.deepEqual (waitForIt read base, '/'), message: 'Welcome to Goat Cafe'
+  assert.equal (waitForIt read base, '/null'), nothing
+  assert.equal (waitForIt read base, '/no'), no
+  empty = waitForIt fetch base + '/empty'
+  assert.equal empty.status, 204
+  assert.equal (waitForIt read base, '/later', 202), 'queued'
+  assert.equal (waitForIt read base, '/manual', 201), 'manual'
+  data = waitForIt read base, '/data'
+  assert.equal data.status, 409
+  assert.deepEqual (waitForIt read base, '/missing', 404), msg: 'Not found'
+
+# Ensure asynchronous failures, middleware exceptions and deliberate problems stay distinct.
+test 'unexpected errors never reveal the thrown details', (t) ->
+  app = application()
+  app.get '/conflict', -> panic problem 409, 'Cart changed'
+  app.get '/async', -> waitForIt Promise.reject make Error 'never echo me'
+  app.get '/sync', -> panic make Error 'never echo me'
+  app.use -> panic make Error 'middleware internals'
+  base = waitForIt serve t, app
+  assert.deepEqual (waitForIt read base, '/conflict', 409), msg: 'Cart changed'
+  forEvery url in ['/async', '/sync', '/middleware']
+    assert.deepEqual (waitForIt read base, url, 500), msg: 'Internal server error'
+
+# A delegated parser must see the original stream. If Wardell had already
+# consumed it, Express would skip the child limit and return success.
+test 'a mounted app can own JSON limits and parsing', (t) ->
+  app = application json: no
+  child = express.Router()
+  child.use express.json(limit: 16)
+  child.post '/echo', (req, res) -> res.json req.body
+  app.mount child
+  base = waitForIt serve t, app
+  # Send the selected payload through the actual body parser.
+  post = (body) ->
+    fetch base + '/echo', {method: 'POST', headers: {'Content-Type': 'application/json'}, body}
+  small = waitForIt post '{"id":1}'
+  assert.deepEqual (waitForIt small.json()), {id: 1}
+  large = waitForIt post '{"content":"too long"}'
+  assert.equal large.status, 413
+
+# Check middleware order, JSON limits and malformed input on a mounted Express router.
+test 'mounted applications see parsed JSON and middleware in the declared order', (t) ->
+  app = application()
+  # A nested Express app owns its own headers. Wardell must not mutate it.
+  child = express()
+  child.disable 'x-powered-by'
+  app.use (req, res, next) ->
+    req.called = yes
+    next()
+  child.post '/echo', (req, res) -> res.json [req.called, req.body]
+  app.mount child
+  base = waitForIt serve t, app
+  # Vary encoding and payload size to distinguish transport errors.
+  post = (body, status, encoding = 'identity') ->
+    headers = {'content-type': 'application/json', 'content-encoding': encoding}
+    read base, '/echo', status, {method: 'POST', headers, body}
+  assert.deepEqual (waitForIt post '{"a":1}', 200), [yes, {a: 1}]
+  waitForIt post '{', 400
+  waitForIt post 'a'.repeat(110000), 413
+  waitForIt post '{}', 415, 'unknown'
+
+# Rapid repeated start/stop calls share a listener. A busy port must be retryable.
+test 'isolation, repeated lifecycle calls and failed binding recovery', (t) ->
+  first = application()
+  second = application()
+  first.get '/first', -> 1
+  assert.equal first.status(), 'idle'
+  base = waitForIt serve t, first
+  address = waitForIt first.start()
+  other = waitForIt serve t, second
+  assert.notEqual base, other
+  waitForIt read other, '/first', 404
+  retry = application port: address.port
+  t.after -> retry.stop()
+  waitForIt assert.rejects retry.start(), code: 'EADDRINUSE'
+  assert.equal retry.status(), 'idle'
+  waitForIt Promise.all [first.stop(), first.stop()]
+  assert.equal first.status(), 'idle'
+  waitForIt retry.start()
+  assert.equal retry.status(), 'listening'
+  waitForIt retry.stop()
+  waitForIt Promise.all [first.start(), first.stop()]
+  assert.equal first.status(), 'idle'
+
+# A failed dependency blocks readiness but never liveness.
+test 'health reports failure and recovery without a restart', (t) ->
+  mode = 'down'
+  # Control completion of the database readiness dependency.
+  ready = ->
+    panic make Error 'database detail' if mode is 'error'
+    mode is 'up'
+  base = waitForIt serve t, application {ready}
+  assert.deepEqual (waitForIt read base, '/_wardell/live'), live: yes
+  waitForIt read base, '/_wardell/ready', 503
+  mode = 'error'
+  assert.deepEqual (waitForIt read base, '/_wardell/ready', 503), ready: no
+  mode = 'up'
+  assert.deepEqual (waitForIt read base, '/_wardell/ready'), ready: yes
+
+# An uncooperative dependency cannot exhaust the app with concurrent probes.
+test 'a timed-out readiness probe is aborted and held until settlement', (t) ->
+  calls = 0
+  signal = nothing
+  task = gate()
+  # Observe cancellation when readiness exceeds its deadline.
+  ready = (abort) ->
+    signal = abort
+    calls += 1
+    task.promise
+  base = waitForIt serve t, application {ready, readyTimeoutMs: 40}
+  # Request the public readiness URL and require an unavailable response.
+  probe = -> read base, '/_wardell/ready', 503
+  waitForIt Promise.all [probe(), probe()]
+  assert.equal signal.aborted, yes
+  waitForIt probe()
+  assert.equal calls, 1
+  task.open()
+
+# Closing a listener lets an already-running handler finish before releasing it.
+test 'graceful stop drains an active request', (t) ->
+  app = application()
+  entered = gate()
+  finish = gate()
+  app.get '/', ->
+    entered.open()
+    waitForIt finish.promise
+    'finished'
+  base = waitForIt serve t, app
+  response = read base, '/'
+  waitForIt entered.promise
+  stopped = app.stop()
+  assert.equal app.status(), 'stopping'
+  waitForIt assert.rejects app.start(), /stopping/
+  finish.open()
+  assert.equal (waitForIt response), 'finished'
+  waitForIt stopped
+  assert.equal app.status(), 'idle'
+
+# Enforce the upper bound if an application handler never responds.
+test 'shutdown deadline closes a stuck connection', (t) ->
+  app = application shutdownMs: 40
+  entered = gate()
+  finish = gate()
+  app.get '/', ->
+    entered.open()
+    waitForIt finish.promise
+  base = waitForIt serve t, app
+  failed = assert.rejects fetch(base + '/')
+  waitForIt entered.promise
+  waitForIt app.stop()
+  waitForIt failed
+  finish.open()
+  assert.equal app.status(), 'idle'

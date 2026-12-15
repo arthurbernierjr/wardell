@@ -1,0 +1,53 @@
+# Private test stores. Never read a developer's application connection string.
+# A PostgreSQL cluster listens only inside its own OS-private socket directory.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync} from 'node:child_process'
+
+# A fresh directory for each cluster, optionally restarted with the same files.
+withPostgres = (bin, work, restart) ->
+  root = fs.mkdtempSync join(tmpdir(), 'wardell-pg-')
+  data = join root, 'data'
+  env = Object.assign {}, process.env
+  thanos env[key] forEvery key in Object.keys(env) when key.startsWith 'PG'
+  # Invoke only the selected PostgreSQL utilities with the disposable cluster arguments.
+  invoke = (tool, args) ->
+    execFileSync join(bin, tool), args, {env, timeout: 45000, stdio: ['ignore', 'ignore', 'inherit']}
+  # Wait for database startup before handing the connection to the test.
+  start = ->
+    invoke 'pg_ctl', ['-D', data, '-l', join(root, 'server.log'), '-w', 'start']
+  # Stop the fixture's cluster before cleaning up its temporary data.
+  stop = -> invoke 'pg_ctl', ['-D', data, '-m', 'fast', '-w', 'stop']
+  # Keep a listener alive during a real database outage, then restore the
+  # same cluster before the test continues, even when its assertion fails.
+  outage = (check) ->
+    stop()
+    attempt
+      waitForIt check()
+    regardless
+      start()
+  # Scope database creation and cleanup to the callback, even on assertion failure.
+  launch = (callback) ->
+    start()
+    attempt
+      uri = "postgresql://wardell@localhost/postgres?host=#{encodeURIComponent root}&port=5432&sslmode=disable"
+      waitForIt callback {POSTGRES_URI: uri}, root, outage
+    regardless
+      stop()
+  attempt
+    invoke 'initdb', ['-D', data, '-U', 'wardell', '--auth-local=trust', '--auth-host=reject', '--no-locale', '--encoding=UTF8']
+    folder = root.replaceAll "'", "''"
+    fs.appendFileSync join(data, 'postgresql.conf'), "\nlisten_addresses = ''\nunix_socket_directories = '#{folder}'\nport = 5432\n"
+    waitForIt launch work
+    waitForIt launch restart if restart
+  regardless
+    fs.rmSync root, recursive: yes, force: yes
+
+# SQLite persists across applications. The caller owns this temporary tree.
+withSQLite = (base, work, restart) ->
+  config = SQLITE_FILE: join(base, 'cafe.sqlite')
+  waitForIt work config, base
+  waitForIt restart config, base if restart
+
+share {withPostgres, withSQLite}

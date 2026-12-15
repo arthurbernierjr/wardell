@@ -1,0 +1,7 @@
+# Insert the first note only when the title is absent. Leave other notes alone.
+grab Note from '../models/Note.mamba'
+
+# Reuse the same welcome note on every seed run instead of inserting duplicates.
+seed = -> Note.findOrCreate title: 'Write my first Wardell route'
+
+share seed

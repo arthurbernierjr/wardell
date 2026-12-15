@@ -1,0 +1,109 @@
+# Exercise the generated handbook through Wardell. Inspect actual DOM targets
+# and both navigation layouts, including source pages that have no diagram.
+grab {application} from '../dist/index'
+grab {join} from 'node:path'
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab manifest from '../package.json'
+grab {sections, introductions} from './guides'
+
+grab {chromium} from 'playwright'
+
+# Return only browser-observable facts. Each rendered document contributes
+# its own anchors to the inventory, so cross-page fragments are checked too.
+inspect = ->
+  links = Array.from document.links, (link) -> link.getAttribute 'href'
+  anchors = Array.from document.querySelectorAll('[id]'), (node) -> node.id
+  fits = document.documentElement.scrollWidth <= window.innerWidth
+  {links, anchors, fits}
+
+# Measure the visible SVG at the actual font size, including narrower screens.
+# A label can overrun its plate without making the document itself wider.
+legible = ->
+  graphics = Array.from(document.querySelectorAll('.drawing svg')).filter (svg) -> svg.clientWidth > 0
+  return no unless graphics.length is 1
+  svg = graphics[0]
+  return no unless svg.getAttribute('aria-label') and svg.querySelectorAll('text').length is 6
+  Array.from(svg.querySelectorAll('text')).every (label) ->
+    box = label.getBoundingClientRect()
+    panel = label.parentNode.querySelector('rect').getBoundingClientRect()
+    box.left >= panel.left and box.right <= panel.right and box.height >= 11
+
+# Follow local links and verify the active guide and diagram at both viewport sizes.
+check = ->
+  folder = join __dirname, 'dist'
+  files = fs.readdirSync(folder).filter (name) -> name.endsWith '.html'
+  guides = sections.flatMap (group) -> group[1]
+  assert.equal guides.length, 25
+  host = application()
+  host.frontend folder
+  address = waitForIt host.start()
+  origin = "http://127.0.0.1:#{address.port}/"
+  attempt
+    browser = waitForIt chromium.launch()
+    page = waitForIt browser.newPage()
+    page.setDefaultTimeout 5000
+    errors = []
+    page.on 'pageerror', (issue) -> errors.push issue.message
+    waitForIt page.goto origin + 'index.html'
+    assert.equal (waitForIt page.locator('header small').innerText()), 'V2.0.2'
+    # Predict a new note, a duplicate, then a rejected blank. Reset must
+    # clear the simulated state rather than just changing the label.
+    forEvery [button, outcome] in [['Save title','201 Created'],['Save title','409 Conflict'],['Try blank','400 Bad Request'],['Reset','1 note'],['Save title','201 Created']]
+      waitForIt page.getByRole('button',{name:button,exact:yes}).click()
+      assert.ok (waitForIt page.locator('output').innerText()).startsWith outcome
+    waitForIt page.keyboard.press '/'
+    waitForIt page.locator('#term').fill 'Todo MongoDB'
+    waitForIt page.locator('#results a').first().click()
+    assert.ok page.url().endsWith '/todo.html'
+    waitForIt page.locator('#find').click()
+    waitForIt page.locator('#term').fill 'zzzzzzz'
+    assert.equal (waitForIt page.locator('#results a').count()), 0
+    waitForIt page.keyboard.press 'Escape'
+    waitForIt page.locator('.copy').first().click()
+    waitForIt page.getByRole('button',{name:/Copied|Selected for copying/}).waitFor()
+    targets = make Map()
+    references = []
+    forEvery file in files
+      response = waitForIt page.goto origin + file
+      assert.equal response.status(), 200
+      report = waitForIt page.evaluate inspect
+      assert.ok report.fits, file
+      targets.set file, report.anchors
+      forEvery link in report.links when not /^https?:/.test link
+        [name, anchor] = link.split '#'
+        references.push [name or file, anchor, file]
+    forEvery [name, anchor, file] in references
+      assert.ok targets.has(name), "#{file} links to #{name}"
+      if anchor
+        assert.ok targets.get(name).includes(anchor), "#{file} expects #{anchor} on #{name}"
+    forEvery width in [1440, 960, 375, 320]
+      waitForIt page.setViewportSize {width, height: 940}
+      forEvery [id, label] in guides
+        waitForIt page.goto origin + id + '.html'
+        assert.equal (waitForIt page.locator('header small').textContent()), "v#{manifest.version}"
+        assert.ok introductions[id], id
+        assert.equal (waitForIt page.locator('.lead').textContent()), introductions[id]
+        if width <= 940
+          waitForIt page.locator('.menu summary').click()
+        current = page.locator 'a[aria-current]:visible'
+        assert.equal (waitForIt current.innerText()), label
+        if width <= 940
+          waitForIt page.locator('.menu summary').click()
+        assert.equal (waitForIt page.locator('figure li').count()), 3
+        assert.ok (waitForIt page.evaluate inspect).fits, id
+        assert.ok (waitForIt page.evaluate legible), "#{id} #{width}px figure"
+        if process.env.GUIDE_SCREENSHOTS and id in ['cookout', 'cafe', 'todo', 'sql', 'relations', 'index']
+          waitForIt page.locator('figure').screenshot path: join(process.env.GUIDE_SCREENSHOTS, "#{id}-#{width}.png")
+        if process.env.GUIDE_SCREENSHOTS and id is 'index'
+          waitForIt page.evaluate -> window.scrollTo 0, 0
+          waitForIt page.screenshot path: join(process.env.GUIDE_SCREENSHOTS, "guide-#{width}.png")
+    assert.deepEqual errors, []
+    present "PASS #{files.length} documents, #{guides.length} guides, desktop and mobile"
+  regardless
+    waitForIt browser?.close()
+    waitForIt host.stop()
+
+check().catch (issue) ->
+  complain issue
+  process.exitCode = 1

@@ -1,0 +1,24 @@
+# Public markup can be rendered without a customer. Order routes have no
+# server-side identity because the original token lives in browser storage.
+grab {serve} from '@codecomeup/kofu/server'
+grab {route} from '@codecomeup/kofu/router'
+grab {Komponent} from '@codecomeup/kofu/core'
+grab {p} from '@codecomeup/kofu/view'
+grab {Shell} from './app/kofu/routes'
+grab {Auth} from './app/kofu/Auth'
+
+# Render an interim view until the browser supplies its stored credentials.
+blueprint Pending inheritsFrom Komponent
+  # Keep private cart data out of the anonymous HTML response.
+  present: -> p 'Checking your session…'
+routes = [
+  route '/', Shell, [
+    route '', Auth
+    route 'orders', Pending
+    route 'orders/new', Pending
+    route 'orders/:id', Pending
+  ]
+]
+# Pass the request context to the same route definitions used by the browser.
+pages = (context) -> serve {routes, context}
+share {pages}

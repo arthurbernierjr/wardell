@@ -1,0 +1,94 @@
+# Enhance a fully linked handbook. Search stays on the device, the notes
+# simulation is reset on reload and copying always uses the original text.
+get = (selector) -> document.querySelector selector
+dialog = get 'dialog'
+query = get '#term'
+results = get '#results'
+trigger = get '#find'
+
+# Prefer direct heading matches and keep result links usable by keyboard.
+search = ->
+  words = query.value.trim().toLowerCase().split /\s+/
+  matches = []
+  forEvery [href,title,body] in window.wardellIndex
+    heading = title.toLowerCase()
+    text = heading + ' ' + body.toLowerCase()
+    if words.every (word) -> text.includes word
+      score = if words.every((word) -> heading.includes word) then 0 otherwise 1
+      matches.push {href,title,score}
+  matches.sort (left,right) -> left.score - right.score
+  results.replaceChildren()
+  forEvery item in matches.slice 0,15
+    anchor = document.createElement 'a'
+    anchor.href = item.href
+    anchor.textContent = item.title
+    # Close on fragment navigation too, even when the document stays loaded.
+    anchor.onclick = -> dialog.close()
+    results.append anchor
+  get('#matches').textContent = if matches.length then "Showing #{results.childElementCount} of #{matches.length}" otherwise 'No matches. Try a shorter word.'
+
+# Open from the header, slash or the usual command palette shortcut.
+openSearch = ->
+  dialog.showModal()
+  query.value = ''
+  search()
+  query.focus()
+
+trigger.hidden = no
+trigger.onclick = openSearch
+get('#close').onclick = -> dialog.close()
+query.oninput = search
+document.addEventListener 'keydown', (event) ->
+  if dialog.open
+    if event.key is 'Escape'
+      event.preventDefault()
+      dialog.close()
+      trigger.focus()
+    return
+  if event.key is '/' or (event.key is 'k' and (event.ctrlKey or event.metaKey))
+    event.preventDefault()
+    openSearch()
+
+# In a browser without clipboard permission, select the example for manual copy.
+copyControl = (block) ->
+  button = document.createElement 'button'
+  button.className = 'copy'
+  button.textContent = 'Copy code'
+  block.before button
+  # A permission denial must leave the source text available to select.
+  button.onclick = ->
+    attempt
+      waitForIt navigator.clipboard.writeText block.textContent
+      button.textContent = 'Copied'
+    onFail
+      selection = window.getSelection()
+      range = document.createRange()
+      range.selectNodeContents block
+      selection.removeAllRanges()
+      selection.addRange range
+      button.textContent = 'Selected for copying'
+    setTimeout (-> button.textContent = 'Copy code'), 2200
+copyControl block forEvery block in document.querySelectorAll 'main pre'
+
+# Only the two supplied inputs are simulated. Reusing the same normalized
+# title leaves the count unchanged, just as the starter's unique index does.
+lab = get '.practice'
+if lab
+  lab.hidden = no
+  output = get '.practice output'
+  initial = output.textContent
+  saved = no
+  get('#reset').onclick = ->
+    saved = no
+    output.textContent = initial
+  forEvery choice in lab.querySelectorAll '[data-title]'
+    # Read the activated button so the loop cannot capture the final input.
+    choice.onclick = (event) ->
+      title = event.currentTarget.dataset.title.trim()
+      status = consider
+        when not title then '400 Bad Request · A blank title is invalid.'
+        when saved then '409 Conflict · That title already exists.'
+        otherwise
+          saved = yes
+          '201 Created · Learn Wardell is saved.'
+      output.textContent = status + (if saved then ' 2 notes.' otherwise ' 1 note.')

@@ -1,0 +1,49 @@
+# Optional persistence test. Launch a disposable mongod with a private data
+# directory and an OS-selected port. Never connect to a supplied database URI.
+grab fs from 'node:fs'
+grab path from 'node:path'
+grab {spawn} from 'node:child_process'
+grab {once} from 'node:events'
+grab {setTimeout} from 'node:timers/promises'
+
+# observedPort reads only this child's structured startup log.
+observedPort = (log) ->
+  return nothing unless fs.existsSync log
+  forEvery row in fs.readFileSync(log, 'utf8').split '\n' when row.includes 'Waiting for connections'
+    attempt
+      port = JSON.parse(row).attr.port
+      return port if Number.isInteger(port) and port > 0
+    onFail
+      continue
+  nothing
+
+# Each run uses a fresh port and log even when restarting the same data directory.
+launch = (data, log, executable, useDatabase) ->
+  args = ['--bind_ip', '127.0.0.1', '--port', '0', '--nounixsocket', '--dbpath', data, '--logpath', log]
+  child = spawn executable, args, stdio: 'ignore'
+  waitForIt once child, 'spawn'
+  ended = once child, 'close'
+  attempt
+    forEvery i in [0...200]
+      port = observedPort log
+      if port
+        waitForIt useDatabase "mongodb://127.0.0.1:#{port}/wardell_cafe"
+        return
+      break if child.exitCode exists
+      waitForIt setTimeout 50
+    panic make Error 'The disposable database did not start.'
+  regardless
+    child.kill 'SIGTERM' unless child.exitCode exists
+    waitForIt ended
+
+# withMongo gives the caller a private database and awaits a clean shutdown.
+# Optional restart checks must reopen the same files without running a seed.
+withMongo = (base, executable, useDatabase, onRestart) ->
+  fs.accessSync executable, fs.constants.X_OK
+  data = path.join base, 'mongo'
+  fs.mkdirSync data
+  waitForIt launch data, path.join(base, 'mongo.log'), executable, useDatabase
+  if onRestart
+    waitForIt launch data, path.join(base, 'restarted.log'), executable, onRestart
+
+share {withMongo}

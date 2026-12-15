@@ -1,0 +1,23 @@
+# Batch category lookups for the list. Keep detail responses small and
+# preserve the original JSON null for an unknown but valid item ID.
+grab {input} from '@codecomeup/wardell'
+grab Item from '../models/Item.mamba'
+grab {listed, detail} from '../views/menu.mamba'
+
+itemKey = input.objectId()
+# Use the populated category's display position rather than alphabetical dish order.
+categoryOrder = (item) -> item.category.sortOrder
+
+# Load the menu with categories before arranging the customer-facing list.
+index = ->
+  items = waitForIt Item.withRelation('category').ascending 'name'
+  ordered = _.sortBy items, categoryOrder
+  _.map ordered, listed
+
+# Resolve a single dish and shape its details for the menu view.
+show = (ctx) ->
+  itemId = ctx.param 'id', itemKey
+  item = waitForIt Item.find itemId
+  if item then detail item otherwise nothing
+
+share {index, show}

@@ -1,0 +1,169 @@
+# Collect blueprint declarations without sharing mutable statics across subclasses.
+# Read a schema once at application setup. Storage adapters can inspect that same
+# immutable definition without attaching a connection to the blueprint.
+drafts = make WeakMap()
+schemas = make WeakMap()
+system = ['_id', '__v', 'createdAt', 'updatedAt']
+flags = ['trim', 'normalize', 'unique']
+optionsByKind =
+  text: ['trim', 'min', 'max', 'default', 'unique']
+  email: ['normalize', 'unique']
+  password: []
+  integer: ['min', 'max', 'default', 'unique']
+  boolean: ['default']
+  snapshot: ['fields']
+  hasMany: ['model', 'foreignKey']
+  belongsTo: ['model']
+  embedsMany: ['model']
+
+# Allow plain declaration objects only. Reject typos at the definition site.
+optionsFor = (options, allowed) ->
+  unless options and Object.getPrototypeOf(options) is Object.prototype
+    panic make TypeError 'Expected a plain options object'
+  forEvery key in Object.keys options
+    panic make TypeError "Unknown option #{key}" unless key in allowed
+    if key in flags and typeof options[key] isnt 'boolean'
+      panic make TypeError "Expected boolean #{key}"
+  options
+
+# Field names must never shadow methods or influence object prototypes.
+checkName = (name) ->
+  unless typeof name is 'string' and /^[A-Za-z_][A-Za-z_0-9]*$/.test(name) and not (name of Object.prototype)
+    panic make TypeError "Invalid field name #{name}"
+  name
+
+# Allocate a declaration list per receiver, including derived blueprints.
+draft = (owner) ->
+  panic make Error "Schema for #{owner.name} is sealed" if schemas.has owner
+  unless drafts.has owner
+    drafts.set owner, {fields: {}, indexes: [], timestamps: no}
+  drafts.get owner
+
+# Measure strings by length and numbers by value. Bounds apply on explicit
+# validation, so adapters can still read older records after a policy change.
+checkRange = (field, value) ->
+  size = if field.kind is 'text' then value.length otherwise value
+  if size < field.min or size > field.max
+    panic make RangeError "#{field.name} is outside its declared range"
+
+# portableText accepts '🐐' but rejects isolated UTF-16 halves and NUL.
+# SQL cannot persist NUL everywhere and UTF-8 drivers replace lone surrogates.
+portableText = (value) ->
+  typeof value is 'string' and value.isWellFormed() and not value.includes '\x00'
+
+# Enforce the exact scalar type. Zero and false are values, never missing defaults.
+scalar = (field, value) ->
+  kind = field.kind
+  if kind is 'integer'
+    panic make TypeError "Expected an integer for #{field.name}" unless Number.isSafeInteger value
+  otherwise if kind is 'boolean'
+    panic make TypeError "Expected a boolean for #{field.name}" unless typeof value is 'boolean'
+  otherwise
+    panic make TypeError "Expected text for #{field.name}" unless portableText value
+    value = value.trim() if field.trim
+    value = value.trim().toLowerCase() if field.normalize
+  value
+
+# Snapshot lists and unique keys both require distinct names in declaration order.
+namesOf = (names) ->
+  unless Array.isArray(names) and names.length and (make Set names).size is names.length
+    panic make TypeError 'Expected a nonempty list of distinct field names'
+  Object.freeze names.map checkName
+
+# The receiver is the declaring blueprint, for example Item.integer 'priceCents'.
+declare = (owner, kind, name, options = {}) ->
+  checkName name
+  table = draft owner
+  if name in system or name in ['then', 'toJSON'] or name of owner.prototype or Object.hasOwn(table.fields, name)
+    panic make Error "Reserved or duplicate field #{name}"
+  field = Object.assign {name, kind}, optionsFor(options, optionsByKind[kind])
+  forEvery bound in ['min', 'max'] when Object.hasOwn field, bound
+    unless Number.isSafeInteger(field[bound]) and (kind isnt 'text' or field[bound] >= 0)
+      panic make TypeError "Invalid #{bound} for #{name}"
+  panic make RangeError "Invalid range for #{name}" if field.min > field.max
+  if Object.hasOwn field, 'default'
+    field.default = scalar field, field.default
+    checkRange field, field.default
+  field.fields = namesOf field.fields if kind is 'snapshot'
+  if kind in ['belongsTo', 'hasMany']
+    checkName field.model if Object.hasOwn field, 'model'
+    checkName field.foreignKey if Object.hasOwn field, 'foreignKey'
+  table.fields[name] = Object.freeze field
+  unique owner, [name] if field.unique
+  owner
+
+# Preserve index order and copy the predicate, e.g. one unpaid order per user.
+index = (owner, keys, distinct = no, where = {}) ->
+  unless keys and Object.getPrototypeOf(keys) is Object.prototype and Object.keys(keys).length
+    panic make TypeError 'Expected index keys'
+  forEvery name in Object.keys keys
+    checkName name
+    panic make TypeError "Invalid index direction for #{name}" unless keys[name] in [1, -1]
+  unless where and Object.getPrototypeOf(where) is Object.prototype
+    panic make TypeError 'Expected a partial index predicate'
+  forEvery name in Object.keys where
+    checkName name
+    value = where[name]
+    unless typeof value in ['boolean', 'string'] or Number.isSafeInteger value
+      panic make TypeError "Invalid index condition for #{name}"
+  entry =
+    keys: Object.freeze Object.assign({}, keys)
+    unique: distinct
+    where: Object.freeze Object.assign({}, where)
+  draft(owner).indexes.push Object.freeze entry
+  owner
+
+# A single or compound unique index uses ascending keys by default.
+unique = (owner, names, options = {}) ->
+  optionsFor options, ['where']
+  keys = {}
+  keys[name] = 1 forEvery name in namesOf names
+  index owner, keys, yes, options.where
+
+# Enable managed timestamps independently of where indexes were declared.
+timestamps = (owner) ->
+  table = draft owner
+  panic make Error 'Duplicate timestamps declaration' if table.timestamps
+  table.timestamps = yes
+  owner
+
+# Verify deferred references once all fields, including timestamps, are known.
+checkIndexes = (definition) ->
+  seen = make Set()
+  forEvery entry in definition.indexes
+    forEvery name in Object.keys(entry.keys).concat Object.keys(entry.where)
+      field = definition.fields[name]
+      managed = name in ['_id', '__v'] or (definition.timestamps and name in ['createdAt', 'updatedAt'])
+      unless managed or (field and field.kind not in ['hasMany', 'embedsMany', 'snapshot', 'password'])
+        panic make Error "Cannot index #{definition.name}.#{name}"
+      if field and Object.hasOwn(entry.where, name) and field.kind isnt 'belongsTo'
+        scalar field, entry.where[name]
+    condition = Object.keys(entry.where).sort().map (key) -> [key, entry.where[key]]
+    signature = JSON.stringify [entry.keys, condition]
+    panic make Error "Duplicate index on #{definition.name}" if seen.has signature
+    seen.add signature
+
+# Compile inherited declarations through the prototype chain. MambaScript
+# copies static methods at inheritance time, so this uses the actual receiver.
+schemaFor = (owner) ->
+  return schemas.get owner if schemas.has owner
+  parent = Object.getPrototypeOf(owner.prototype).constructor
+  base = if parent is Object then {fields: {}, indexes: [], timestamps: no} otherwise schemaFor parent
+  own = draft owner
+  fields = Object.assign {}, base.fields
+  forEvery name in Object.keys own.fields
+    panic make Error "Duplicate inherited field #{name}" if Object.hasOwn fields, name
+    fields[name] = own.fields[name]
+  forEvery name in Object.keys fields
+    panic make Error "Method shadows field #{name}" if name of owner.prototype
+  definition =
+    name: owner.name
+    fields: Object.freeze fields
+    columns: Object.freeze Object.values fields
+    timestamps: base.timestamps or own.timestamps
+    indexes: Object.freeze base.indexes.concat own.indexes
+  checkIndexes definition
+  schemas.set owner, Object.freeze definition
+  definition
+
+share {declare, index, unique, timestamps, schemaFor, checkRange, scalar, portableText}

@@ -1,0 +1,183 @@
+# Exercise error branches with real requests and simulate failures only at
+# the resource boundary (a disconnected response or a held connection).
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {application, env, reply, input, Account} from '@codecomeup/wardell'
+grab {memory, sqlite} from '@codecomeup/wardell/data'
+grab {client} from '@codecomeup/wardell/testing'
+grab {endpoint, sendFailure, readiness} from '../dist/responses'
+grab context from '../dist/context'
+grab {capacity} from '../dist/capacity'
+grab {duplicate, checkAccount} from '../dist/credentials'
+grab {bearer, identityFor, writeRule} from '../dist/identity'
+grab {throttle} from '../dist/throttle'
+
+# A bodyless response retains its explicit status. A controller returning
+# nothing implicitly still gets 204. A stale readiness promise must retire.
+test 'restart resets a stuck readiness probe and preserves explicit replies', ->
+  stuck = Promise.withResolvers()
+  attempts = 0
+  # Let the test determine when the readiness probe completes.
+  ready = ->
+    attempts += 1
+    if attempts is 1 then stuck.promise otherwise yes
+  app = application {ready, readyTimeoutMs: 25}
+  app.get '/empty', -> reply 404
+  app.get '/raw', (ctx) -> ctx.response.end 'abc'
+  http = waitForIt client app
+  attempt
+    waitForIt http.get('/_wardell/ready').expect 503
+    waitForIt http.get('/empty').expect 404
+    assert.deepEqual (waitForIt http.get('/raw').expect 200), Buffer.from 'abc'
+    assert.throws (-> http.post '/raw', Symbol()), /JSON body/
+  regardless
+    waitForIt http.close()
+  again = waitForIt client app
+  attempt
+    waitForIt again.get('/_wardell/ready').expect 200
+    stuck.resolve no
+    assert.equal attempts, 2
+  regardless
+    waitForIt again.close()
+
+# Refuse bad adapters before the listener opens. Closing during a failed
+# offline seed must settle even if stop is called in the same tick.
+test 'configuration and startup errors are recoverable', ->
+  assert.equal env().get('PATH'), process.env.PATH
+  assert.throws (-> env []), /settings/
+  assert.equal env({KEY: ' custom '}).secretOrTemporary('KEY'), ' custom '
+  app = application()
+  assert.throws (-> app.transaction -> 1), /SQL/
+  assert.throws (-> app.seed 0), /seed function/
+  assert.throws (-> app.seed (-> 1), []), /seed options/
+  assert.throws (-> app.group '/x'), /synchronous/
+  waitForIt assert.rejects client(nothing), /Wardell application/
+  waitForIt assert.rejects client(app, []), /client options/
+  broken = application database: sqlite(':memory:')
+  broken.seed -> panic make Error 'seed failed'
+  failure = assert.rejects broken.runSeed(), /seed failed/
+  waitForIt broken.stop()
+  waitForIt failure
+  assert.equal broken.status(), 'idle'
+  waitForIt app.start()
+  closing = app.stop()
+  waitForIt assert.rejects app.connect(), /stopping/
+  waitForIt closing
+  life = {status: (-> 'listening'), generation: (-> 1)}
+  check = readiness life, {}, ready: -> no
+  assert.equal (waitForIt check()).status, 503
+
+# Exercise the public error contract even when middleware fails after headers.
+test 'untyped failures and reader boundaries stay predictable', ->
+  assert.throws (-> endpoint no), /function/
+  assert.equal context({headers: {}}, {}).auth.issue, missing
+  assert.equal sendFailure(12, {}, {headersSent: yes}, (err) -> err), 12
+  res = {status: (code) -> json: (body) -> {code, body}}
+  assert.equal sendFailure(nothing, {}, res).code, 500
+  assert.throws (-> input.text []), /options/
+  # Match a rejection without depending on the submitted input appearing in the error.
+  expectBad = (reader, value, pattern) ->
+    assert.throws (-> reader value), (issue) -> issue.status is 400 and pattern.test issue.message
+  expectBad input.object({}), {a: 1}, /empty/
+  expectBad input.text({min: 2}), 'a', /2 characters/
+  expectBad input.text({min: 1}), '', /one character/
+  expectBad input.text({max: 1}), 'ab', /one character/
+  expectBad input.email(), 'a'.repeat(255), /email/i
+
+# A queued exclusive operation blocks later work. Drain cancels queued work
+# and completes only when the last owner has released its permit.
+test 'queue fairness, shutdown and rejection after drain', ->
+  gate = capacity 2, 5, 1000
+  latch = Promise.withResolvers()
+  order = []
+  active = gate.use -> latch.promise
+  exclusive = gate.use (-> order.push 1), yes
+  tail = gate.use -> order.push 2
+  latch.resolve()
+  waitForIt Promise.all [active, exclusive, tail]
+  assert.deepEqual order, [1, 2]
+  hold = Promise.withResolvers()
+  blocker = gate.use (-> hold.promise), yes
+  refused = assert.rejects gate.use((-> 3)), /unavailable/
+  close = gate.drain()
+  waitForIt refused
+  waitForIt assert.rejects gate.use((-> 4)), /unavailable/
+  hold.resolve()
+  waitForIt Promise.all [blocker, close]
+
+# The account needs both fields. Optional public fields are selected only
+# when present in storage and requested by the caller.
+blueprint Member inheritsFrom Account
+  @email 'email', unique: yes
+  @password 'password'
+  @text 'name'
+
+# Keep invalid account declarations separate from invalid signed claims.
+test 'identity configuration and incomplete claims', ->
+  # Omit the credential fields to exercise startup validation.
+  blueprint Blank inheritsFrom Account
+  # Declare only part of an account to catch incomplete authentication schemas.
+  blueprint Address inheritsFrom Account
+    @email 'email', unique: yes
+  assert.throws (-> checkAccount Blank), /unique email/
+  assert.throws (-> checkAccount Address), /password/
+  assert.equal duplicate(nothing, 'email'), no
+  settings = {account: Member, key: require('node:crypto').randomBytes(32).toString('hex')}
+  assert.throws (-> bearer []), /settings/
+  assert.throws (-> bearer {other: yes}), /Unknown/
+  assert.throws (-> bearer Object.assign({}, settings, {subject: 'bad'})), /subject/
+  assert.throws (-> bearer Object.assign({}, settings, {unauthorized: 0})), /message/
+  auth = bearer settings
+  app = application {auth, models: [Member], database: memory()}
+  waitForIt assert.rejects app.run((-> Member.register {})), status: 400
+  digest = require('bcryptjs').hashSync 'sample', 4
+  assert.throws (-> writeRule(auth)(Member) {password: digest}), /email/
+  identity = identityFor auth, app.collection
+  proof = identity.profile {_id: '1', email: 'a@b.com'}
+  assert.throws (-> identity.issue {proof}), status: 401
+  assert.equal typeof identity.issue({proof}, {user: {_id: '1'}}), 'string'
+
+# A proof earned in an aborted transaction cannot sign claims. A saved
+# helper cannot issue tokens after its request ends.
+test 'only a live request with committed credentials can issue', ->
+  auth = bearer account: Member, key: require('node:crypto').randomBytes(32).toString('hex')
+  app = application {auth, models: [Member], database: sqlite(':memory:')}
+  saved = nothing
+  person = nothing
+  ended = Promise.withResolvers()
+  later = nothing
+  app.post '/signup', (ctx) ->
+    saved = ctx.auth.issue
+    user = nothing
+    work = app.transaction ->
+      user = waitForIt Member.register email: 'a@b.com', password: 'sample'
+      assert.throws (-> saved {user}), status: 401
+      panic make Error 'rollback'
+    waitForIt assert.rejects work, /rollback/
+    assert.throws (-> saved {user}), status: 401
+    person = waitForIt app.transaction -> Member.register email: 'a@b.com', password: 'sample'
+    later = ended.promise.then -> saved user: person
+    saved user: person
+  http = waitForIt client app
+  attempt
+    assert.equal typeof (waitForIt http.post('/signup').expect 200), 'string'
+    ended.resolve()
+    waitForIt assert.rejects later, {status: 401, message: 'Authentication request ended'}
+    assert.throws (-> saved user: person), {status: 401, message: 'Authentication request ended'}
+  regardless
+    waitForIt http.close()
+
+# Check bounded address accounting without opening thousands of sockets.
+test 'throttle rejects invalid policies and caps address buckets', ->
+  assert.throws (-> throttle {}, 1), /options/
+  assert.throws (-> throttle {}, {other: yes}), /Unknown/
+  assert.throws (-> throttle {}, []), /literal/
+  # Retain the registered handler so the test can invoke it without a listener.
+  capture = (paths, handler) -> handler
+  guard = throttle {post: capture}, ['/login']
+  # Represent a successful check when exercising failure paths around it.
+  ok = -> yes
+  forEvery n in [1..10000]
+    assert.ok guard({ip: String(n)}, {}, ok)
+  res = {set: (-> yes), status: (code) -> json: -> code}
+  assert.equal guard({ip: 'extra'}, res, ok), 429

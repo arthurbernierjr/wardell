@@ -1,0 +1,233 @@
+# Black-box contract for all ten routes. Keep this independent of the controllers,
+# database driver, model helpers and client libraries used by the reference app.
+grab assert from 'node:assert/strict'
+grab {randomUUID} from 'node:crypto'
+grab {withBackend, listen} from './transport'
+
+# request checks the status and response encoding before handing JSON to the caller.
+request = (origin) ->
+  (method, path, status, token, data) ->
+    headers = {}
+    headers.Authorization = "Bearer #{token}" if token
+    headers['Content-Type'] = 'application/json' if data
+    response = waitForIt fetch origin + path, {method, headers, body: JSON.stringify(data)}
+    assert.equal response.status, status, "#{method} #{path} returned #{response.status}"
+    assert.match response.headers.get('content-type'), /application\/json/
+    response.json()
+
+# Exercise account boundaries, menu projections, quantity changes, checkout and history.
+journey = (origin, mode) ->
+  call = request origin
+  if mode is 'wardell'
+    ready = waitForIt call 'GET', '/_wardell/ready', 200
+    assert.equal ready.ready, yes
+    waitForIt call 'GET', '/api/unknown', 404
+    # A request cannot turn itself into the current customer by sending a user.
+    waitForIt call 'POST', '/api/orders/cart/checkout', 401, nothing, user: 'Ann'
+    waitForIt call 'GET', '/api/items?user=Ann', 401
+    waitForIt call 'GET', '/api/items', 401, 'invalid'
+  users = '/api/users'
+  menu = '/api/items'
+  cart = '/api/orders/cart'
+  history = '/api/orders/history'
+  forEvery url in [menu, cart, history, users + '/check-token']
+    waitForIt call 'GET', url, 401
+  email = "#{randomUUID()}@example.com"
+  password = randomUUID()
+  if mode is 'wardell'
+    # Try the same email before the valid signup. Rejection must leave no
+    # account behind and no submitted credentials in the public response.
+    invalid = waitForIt call 'POST', users, 400, nothing, {name: 'Ann', email, password, role: 'owner'}
+    assert.equal invalid.errors[0].code, 'unknown'
+    assert.ok not JSON.stringify(invalid).includes password
+    bad = waitForIt call 'POST', users, 400, nothing, {name: '  ', email: 'bad', password: 'xy'}
+    assert.deepEqual _.pluck(bad.errors, 'field'), ['body.name', 'body.email', 'body.password']
+    long = waitForIt call 'POST', users, 400, nothing, {name: 'Ann', email, password: 'é'.repeat(37)}
+    assert.equal long.errors[0].code, 'maxBytes'
+  created = waitForIt call 'POST', users, 200, nothing, {name: 'Ann', email, password}
+  assert.equal typeof created, 'string'
+  waitForIt call 'POST', users, 400, nothing, {name: 'Ann', email, password}
+  waitForIt call 'POST', users + '/login', 400, nothing, {email, password: randomUUID()}
+  if mode is 'wardell'
+    waitForIt call 'POST', users + '/login', 400, nothing, {email, password, name: 'Ann'}
+    loginEmail = " #{email.toUpperCase()} "
+  otherwise
+    loginEmail = email
+  token = waitForIt call 'POST', users + '/login', 200, nothing, {email: loginEmail, password}
+  claims = JSON.parse Buffer.from(token.split('.')[1], 'base64url').toString()
+  assert.equal claims.user.email, email
+  assert.equal claims.user.password, missing
+  assert.equal claims.exp - claims.iat, 86400
+  expires = waitForIt call 'GET', users + '/check-token', 200, token
+  assert.equal Date.parse(expires), claims.exp * 1000
+
+  items = waitForIt call 'GET', menu, 200, token
+  assert.equal items.length, 22
+  categories = _.groupBy items, (item) -> item.category.name
+  assert.deepEqual Object.keys(categories), ['Sandwiches', 'Seafood', 'Mexican', 'Italian', 'Sides', 'Desserts', 'Drinks']
+  burger = items[0]
+  assert.equal burger.name, 'Hamburger'
+  taco = _.find items, (item) -> item.name is 'Taco'
+  single = waitForIt call 'GET', "#{menu}/#{burger._id}", 200, token
+  assert.equal single.category, burger.category._id
+  assert.equal single.price, 5.95
+  # Fetch exactly the current caller's open order after each edit.
+  getCart = -> call 'GET', cart, 200, token
+  initial = waitForIt getCart()
+  assert.equal initial.totalQty, 0
+  assert.equal initial.user, claims.user._id
+  forEvery item in [burger, burger, taco]
+    waitForIt call 'POST', "#{cart}/items/#{item._id}", 200, token
+  order = waitForIt getCart()
+  assert.equal order._id, initial._id
+  assert.equal order.lineItems.length, 2
+  assert.equal order.totalQty, 3
+  assert.equal Math.round(order.orderTotal * 100), 1385
+  if mode is 'wardell'
+    # The cart already contains food. A rejected checkout or mutation must
+    # leave the same open order, prices, quantities and revision untouched.
+    badId = waitForIt call 'GET', menu + '/invalid', 400, token
+    assert.equal badId.errors[0].field, 'params.id'
+    upper = waitForIt call 'GET', menu + '/' + burger._id.toUpperCase(), 200, token
+    assert.equal upper._id, burger._id
+    waitForIt call 'POST', "#{cart}/items/#{burger._id}", 400, token, {priceCents: 1}
+    waitForIt call 'POST', cart + '/checkout', 400, token, {isPaid: yes}
+    forEvery extra in [{priceCents: 1}, {user: 'other'}, {isPaid: yes}, {orderTotal: 0}]
+      editBody = Object.assign {itemId: burger._id, newQty: 0}, extra
+      denied = waitForIt call 'PUT', cart + '/qty', 400, token, editBody
+      assert.equal denied.errors[0].code, 'unknown'
+    invalidEdit = waitForIt call 'PUT', cart + '/qty', 400, token, {itemId: 'bad', newQty: '1'}
+    assert.deepEqual _.pluck(invalidEdit.errors, 'field'), ['body.itemId', 'body.newQty']
+    assert.deepEqual (waitForIt getCart()), order
+  # Send the menu ID and requested quantity, leaving the price to the server.
+  edit = (item, newQty) -> call 'PUT', cart + '/qty', 200, token, {itemId: item._id, newQty}
+  changed = waitForIt edit burger, 5
+  assert.equal changed.totalQty, 6
+  removed = waitForIt edit taco, 0
+  assert.equal removed.lineItems.length, 1
+  paid = waitForIt call 'POST', cart + '/checkout', 200, token
+  assert.equal paid.isPaid, yes
+  assert.equal paid.orderTotal, 29.75
+  assert.equal paid._id, order._id
+  assert.equal paid.orderId, paid._id.slice(-6).toUpperCase()
+  fresh = waitForIt getCart()
+  assert.notEqual fresh._id, paid._id
+  assert.equal fresh.totalQty, 0
+  if mode is 'wardell'
+    # Three 95-cent cakes expose a floating-point rounding difference. Assert
+    # the actual HTTP response uses Wardell's integer-cent receipt projection.
+    cake = _.find items, (item) -> item.name is 'Cup Cake'
+    waitForIt call 'POST', "#{cart}/items/#{cake._id}", 200, token
+    dessert = waitForIt edit cake, 3
+    assert.equal dessert.orderTotal, 2.85
+    assert.equal dessert.lineItems[0].extPrice, 2.85
+    assert.equal dessert.lineItems[0].item.priceCents, missing
+    assert.equal dessert.lineItems[0].item.price, 0.95
+  mine = waitForIt call 'GET', history, 200, token
+  assert.deepEqual _.pluck(mine, '_id'), [paid._id]
+  other = name: 'Bob', email: "#{randomUUID()}@example.com", password: randomUUID()
+  bob = waitForIt call 'POST', users, 200, nothing, other
+  theirs = waitForIt call 'GET', history, 200, bob
+  assert.deepEqual theirs, []
+  if mode is 'wardell'
+    # The native cart enforces the target quantity limits and paid guard.
+    waitForIt call 'PUT', cart + '/qty', 400, token, {itemId: cake._id, newQty: 100}
+    waitForIt call 'PUT', cart + '/qty', 400, token, {itemId: cake._id, newQty: -1}
+    waitForIt call 'PUT', cart + '/qty', 400, token, {itemId: cake._id, newQty: 1.5}
+    waitForIt call 'POST', cart + '/checkout', 409, bob
+    arrivals = waitForIt Promise.all (call('GET', cart, 200, bob) forEvery i in [0...8])
+    assert.equal (make Set _.pluck(arrivals, '_id')).size, 1
+    waitForIt Promise.all (call('POST', "#{cart}/items/#{burger._id}", 200, bob) forEvery i in [0...4])
+    assert.equal (waitForIt call 'GET', cart, 200, bob).totalQty, 4
+    # Send both requests before reading either response. Only one may close
+    # the order, even if the second reaches the handler after the first.
+    checkout = ->
+      response = waitForIt fetch origin + cart + '/checkout', {method: 'POST', headers: {Authorization: "Bearer #{bob}"}}
+      waitForIt response.json()
+      response.status
+    statuses = waitForIt Promise.all [checkout(), checkout()]
+    assert.deepEqual statuses.sort(), [200, 409]
+    assert.equal (waitForIt call 'GET', history, 200, bob).length, 1
+    return {paid, email, burger, fresh, token, claims}
+  present "PASS #{mode} · 10 endpoints, 22 dishes, checkout, history and separate customers"
+
+# Close the listener even on assertion failure.
+mode = process.argv.slice(-1)[0]
+withBackend mode, (cafe) ->
+  {origin, stop, app} = waitForIt listen cafe, mode
+  attempt
+    proof = waitForIt journey origin, mode
+    if mode is 'wardell'
+      # Refresh a deep link against the real build and keep API misses out of it.
+      home = waitForIt fetch origin
+      assert.equal home.status, 200
+      html = waitForIt home.text()
+      assert.match html, /<script/i
+      page = waitForIt fetch origin + '/orders/new', headers: {Accept: 'text/html'}
+      assert.equal page.status, 200
+      if process.env.WARDELL_KOFU
+        assert.match html, /data-auth-toggle/
+        assert.match html, /id="kofu-data"/
+        shell = waitForIt page.text()
+        assert.match shell, /Checking your session/
+        assert.match shell, /client\.js/
+        assert.ok not shell.includes proof.email
+        assert.ok not shell.includes proof.token
+        forEvery file in ['/client.js', '/client.css']
+          asset = waitForIt fetch origin + file
+          assert.equal asset.status, 200
+          assert.ok (waitForIt asset.text()).length > 500
+      otherwise
+        assert.equal (waitForIt page.text()), html
+      forEvery path in ['/api/unknown', '/missing.js']
+        miss = waitForIt fetch origin + path, headers: {Accept: 'text/html'}
+        assert.equal miss.status, 404
+        assert.deepEqual (waitForIt miss.json()), msg: 'Not found'
+      # Inspect the very same app after HTTP writes. A legacy backend could
+      # return a plausible receipt but would leave these collections empty.
+      {join} = require 'node:path'
+      # Resolve the consumer's installed domain blueprint, avoiding a second copy.
+      model = (name) -> require join(process.cwd(), "domain/models/#{name}.mamba")
+      users = app.collection model 'User'
+      orders = app.collection model 'Order'
+      items = app.collection model 'Item'
+      user = waitForIt users.findOne email: proof.email
+      # Try to replace a credential without hashing and require the write to fail.
+      unsafeEdit = -> Promise.resolve().then -> users.update user._id, password: 'not-a-hash'
+      waitForIt assert.rejects unsafeEdit(), /register/
+      assert.equal (waitForIt users.find user._id).password, user.password
+      assert.match user.password, /^\$2b\$10\$/
+      assert.deepEqual Object.keys(proof.claims).sort(), ['exp', 'iat', 'user']
+      assert.deepEqual Object.keys(proof.claims.user).sort(), ['__v', '_id', 'createdAt', 'email', 'name', 'updatedAt']
+      assert.equal proof.claims.user._id, user._id
+      assert.equal (waitForIt users.where(email: proof.email).all()).length, 1
+      assert.equal (waitForIt orders.where(user: user._id, isPaid: no).all()).length, 1
+      assert.equal (waitForIt orders.find(proof.fresh._id)).totalCents(), 285
+      waitForIt items.update proof.burger._id, priceCents: 800
+      saved = waitForIt orders.find proof.paid._id
+      assert.equal saved.totalCents(), 2975
+      assert.equal saved.lineItems[0].item.priceCents, 595
+      # This user has a paid receipt and a new cart. The other customer
+      # also checked out. Neither their rows nor any credentials belong here.
+      history = users.withRelation('orders').select '_id', 'orders._id', 'orders.isPaid', 'orders.lineItems.item.priceCents'
+      result = waitForIt history.find user._id
+      assert.deepEqual Object.keys(result).sort(), ['_id', 'orders']
+      assert.equal result.orders.length, 2
+      paid = _.find result.orders, (row) -> row.isPaid
+      open = _.find result.orders, (row) -> not row.isPaid
+      assert.deepEqual paid, {_id: proof.paid._id, isPaid: yes, lineItems: [{item: {priceCents: 595}}]}
+      assert.deepEqual open, {_id: proof.fresh._id, isPaid: no, lineItems: [{item: {priceCents: 95}}]}
+      # Keep the signed token unchanged. After deletion it can no longer open
+      # a cart or view receipts, even though its expiration is still tomorrow.
+      call = request origin
+      assert.equal (waitForIt users.delete user._id), yes
+      waitForIt call 'GET', '/api/orders/history', 401, proof.token
+      waitForIt call 'GET', '/api/users/check-token', 401, proof.token
+      # Restore the fixture price for the next browser without seeding on restart.
+      waitForIt items.update proof.burger._id, priceCents: 595
+      store = if process.env.MONGO_URI then 'MongoDB' otherwise 'memory'
+      store = 'SQLite' if process.env.SQLITE_FILE
+      store = 'PostgreSQL' if process.env.POSTGRES_URI
+      present "PASS wardell · native #{store}, 10 endpoints, native auth and account deletion, validated inputs, concurrent carts, scoped orders and projected quotes"
+  regardless
+    waitForIt stop()

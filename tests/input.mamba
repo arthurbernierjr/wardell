@@ -1,0 +1,188 @@
+# Use the public readers directly and over HTTP. Every test defines fresh
+# schemas so that declarations and failed requests cannot affect later cases.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {input, application, Model, Embedded} from '@codecomeup/wardell'
+
+# Confirm both the HTTP status and the reason for the first rejected field.
+fails = (reader, value, code) ->
+  assert.throws (-> reader value), (issue) ->
+    issue.status is 400 and issue.errors[0].code is code
+
+# A successful create must preserve text on a UTF-8 round trip. Exercise
+# raw API input, nested rows, quoted scalars and mutations after construction.
+test 'text travels unchanged between HTTP, models and storage', ->
+  # Put text inside an embedded item so validation must descend into child rows.
+  blueprint Item inheritsFrom Embedded
+    @text 'name'
+  # Exercise ordinary text and a frozen quote in the same record.
+  blueprint Order inheritsFrom Model
+    @text 'title'
+    @embedsMany 'items', Item
+    @belongsTo 'customer'
+    @snapshot 'quote', fields: ['name']
+  app = application database: require('@codecomeup/wardell/data').memory(), models: [Order]
+  orders = app.collection Order
+  title = '🐐 café'
+  assert.equal input.text()(title), title
+  order = make Order {title, items: [{name: title}], quote: {name: title}}
+  assert.equal order.validate().quote.name, title
+  forEvery code in [0, 55296, 56320]
+    broken = "x#{String.fromCharCode code}y"
+    fails input.text(), broken, 'text'
+    assert.throws (-> orders.create customer: broken), /Expected an ID/
+    assert.throws (-> orders.findOne customer: broken), /Expected a string/
+    fails input.email(), "#{broken}@example.org", 'email'
+    fails input.password(), broken, 'password'
+    assert.throws (-> make Order title: broken), /Expected text/
+    assert.throws (-> make Order quote: {name: broken}), /snapshot text/
+    order.items[0].name = broken
+    assert.throws (-> order.validate()), /Expected text/
+  return
+
+# Controllers can reuse the same schema. Each call returns detached data and
+# normalization leaves the caller's original request unchanged.
+test 'nested objects validate declared fields and capture options once', ->
+  bounds = trim: yes, min: 1, max: 3
+  fields = name: input.text bounds
+  contact = input.object fields
+  signup = input.object contact: contact, active: input.boolean()
+  bounds.max = 20
+  fields.name = input.integer()
+  data = contact: {name: ' Ada '}, active: no
+  result = signup data
+  assert.deepEqual result, {contact: {name: 'Ada'}, active: no}
+  result.contact.name = 'Lou'
+  assert.equal data.contact.name, ' Ada '
+  assert.equal signup(data).contact.name, 'Ada'
+  fails contact, {name: 'Long'}, 'max'
+  fails contact, {name: '   '}, 'min'
+  fails contact, {name: 42}, 'text'
+  fails signup, {contact: {name: 'Ada'}, active: 'false'}, 'boolean'
+
+# A missing field, a malformed field and an unknown key can be fixed in one
+# round trip. Untrusted keys and values must stay out of the response.
+test 'collect errors in schema order and omit submitted values and unknown names', ->
+  signup = input.object
+    profile: input.object email: input.email(), name: input.text()
+    password: input.password()
+  body = {profile: {email: 'sentinel', sentinel: 4}, password: 'zz'}
+  assert.throws (-> signup body), (error) ->
+    assert.deepEqual _.pluck(error.errors, 'field'), ['input.profile', 'input.profile.email', 'input.profile.name', 'input.password']
+    assert.deepEqual _.pluck(error.errors, 'code'), ['unknown', 'email', 'required', 'min']
+    assert.doesNotMatch JSON.stringify(error), /sentinel|zz/
+    yes
+
+# A submitted object must contain its own declared keys. A default inherited
+# through a custom prototype does not count as user input.
+test 'require real JSON objects with explicit fields and no extra properties', ->
+  read = input.object qty: input.integer()
+  forEvery value in [nothing, missing, [], '1', Object.create({qty: 1})]
+    fails read, value, 'object'
+  fails read, {}, 'required'
+  fails read, {qty: missing}, 'required'
+  fails read, JSON.parse('{"qty":1,"__proto__":{}}'), 'unknown'
+  fails read, {qty: 1, constructor: yes}, 'unknown'
+  assert.deepEqual read({qty: 0}), {qty: 0}
+
+# Check both inclusive boundaries, unsafe numbers and inputs that JavaScript
+# could coerce. Values of zero and negative ranges must work independently.
+test 'safe integer bounds do not coerce strings, objects or flags', ->
+  qty = input.integer min: 0, max: 99
+  assert.equal qty(0), 0
+  assert.equal qty(99), 99
+  fails qty, -1, 'min'
+  fails qty, 100, 'max'
+  forEvery value in [yes, no, nothing, '0', [], {}, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]
+    fails qty, value, 'integer'
+  offset = input.integer min: -2, max: 0
+  assert.equal offset(-2), -2
+
+# The email reader checks one mailbox format. Normalization is opt-in and
+# cannot silently change a password submitted next to the email.
+test 'normalize ordinary addresses and reject malformed labels and local parts', ->
+  mail = input.email normalize: yes
+  assert.equal mail(' A+B@Cafe.Example.COM '), 'a+b@cafe.example.com'
+  assert.equal input.email()('A@B.test'), 'A@B.test'
+  forEvery value in ['a', 'a@', 'a@b', 'a@@b.co', '.a@b.co', 'a..b@b.co', 'a@-b.co', 'a@b..co', 'a@b .co', 'a@b-.co', 'a'.repeat(65) + '@b.co', {}, []]
+    fails mail, value, 'email'
+
+# Count UTF-8 bytes for the cafe's password adapter. Preserve surrounding
+# whitespace in accepted values. Login must allow a legacy short password.
+test 'separate password enrollment from verification and preserve bytes', ->
+  register = input.password min: 3, maxBytes: 72
+  login = input.password forLogin: yes, maxBytes: 72
+  assert.equal register(' abc '), ' abc '
+  assert.equal register('é'.repeat(36)), 'é'.repeat(36)
+  fails register, ' ab ', 'min'
+  fails register, 'é'.repeat(37), 'maxBytes'
+  fails login, 'x'.repeat(73), 'maxBytes'
+  assert.equal login('x'), 'x'
+  fails login, '', 'password'
+  fails login, 12345, 'password'
+
+# ID handling must be identical for the menu path and the quantity body.
+test 'canonical IDs have exactly 24 hexadecimal digits', ->
+  id = input.objectId()
+  assert.equal id('ABCDEF'.repeat(4)), 'abcdef'.repeat(4)
+  forEvery value in ['0'.repeat(23), '0'.repeat(25), 'z'.repeat(24), [], 42, nothing]
+    fails id, value, 'objectId'
+
+# Invalid schema definitions are coding mistakes. Fail immediately at startup.
+test 'reject invalid bounds, options, field declarations and reader types', ->
+  assert.throws (-> input.text min: -1), TypeError
+  assert.throws (-> input.text trim: 'yes'), TypeError
+  assert.throws (-> input.integer max: 2.5), TypeError
+  assert.throws (-> input.integer min: 3, max: 2), RangeError
+  assert.throws (-> input.password forLogin: yes, min: 3), TypeError
+  assert.throws (-> input.password min: 5, maxBytes: 4), RangeError
+  assert.throws (-> input.email normalise: yes), TypeError
+  assert.throws (-> input.objectId trim: yes), TypeError
+  assert.throws (-> input.object {constructor: input.text()}), TypeError
+  assert.throws (-> input.object {'a.b': input.text()}), TypeError
+  assert.throws (-> input.object count: Number), TypeError
+  assert.throws (-> input.object []), TypeError
+
+# Test the real JSON parser, parameter labels and middleware ordering. Count
+# accepted changes only after all applicable readers have succeeded.
+test 'HTTP validation explains bad fields without executing a rejected edit', (t) ->
+  app = application()
+  t.after -> app.stop()
+  changes = 0
+  identifier = input.objectId()
+  quantity = input.object qty: input.integer(min: 0, max: 99)
+  none = input.empty()
+  app.put '/items/:id', (ctx) ->
+    id = ctx.param 'id', identifier
+    {qty} = ctx.body quantity
+    changes += 1
+    {id, qty}
+  app.post '/checkout', (ctx) ->
+    ctx.body none
+    changes += 1
+    yes
+  address = waitForIt app.start()
+  origin = "http://127.0.0.1:#{address.port}"
+  # Check the status for the declared method, content type and submitted body.
+  send = (method, url, body, status, type = 'application/json') ->
+    headers = {'content-type': type}
+    response = waitForIt fetch origin + url, {method, headers, body}
+    assert.equal response.status, status
+    response.json()
+  path = '/items/' + 'A'.repeat(24)
+  issue = waitForIt send 'PUT', '/items/oops', '{}', 400
+  assert.equal issue.errors[0].field, 'params.id'
+  failure = waitForIt send 'PUT', path, '{"qty":-1,"sentinel":1}', 400
+  assert.equal failure.errors[0].code, 'unknown'
+  assert.equal failure.errors[1].field, 'body.qty'
+  assert.doesNotMatch JSON.stringify(failure), /sentinel/
+  assert.equal (waitForIt send 'PUT', path, '{', 400).msg, 'Invalid request'
+  waitForIt send 'PUT', path, missing, 400
+  waitForIt send 'POST', '/checkout', '{"price":1}', 400
+  waitForIt send 'POST', '/checkout', 'price=1', 415, 'text/plain'
+  assert.equal changes, 0
+  result = waitForIt send 'PUT', path, '{"qty":0}', 200
+  assert.deepEqual result, {id: 'a'.repeat(24), qty: 0}
+  waitForIt send 'POST', '/checkout', missing, 200
+  waitForIt send 'POST', '/checkout', '{}', 200
+  assert.equal changes, 3

@@ -1,0 +1,45 @@
+# There are three different public shapes for a burger. In a list it carries its category, in a detail response it carries the category ID, and in a receipt it drops the menu version. Only the internal snapshot keeps cents.
+dollars = (cents :: Int) :: Number -> cents / 100
+
+# Select the fields that should survive a later menu edit.
+snapshot = (item) ->
+  _id: item._id
+  name: item.name
+  emoji: item.emoji
+  category: item.category
+  priceCents: item.priceCents
+  createdAt: item.createdAt
+  updatedAt: item.updatedAt
+
+# Build the public representation of a dish from its catalog record.
+menuItem = (item) ->
+  # Build the public shape directly. The snapshot keeps integer cents
+  # for future receipts, while this view only exposes the dollar price.
+  _id: item._id
+  name: item.name
+  emoji: item.emoji
+  category: item.category
+  createdAt: item.createdAt
+  updatedAt: item.updatedAt
+  price: dollars item.priceCents
+
+# Prepare a single menu entry for the detail endpoint.
+detail = (item) ->
+  row = menuItem item
+  row.__v = item.__v
+  row
+
+# Shape each result for the menu list rather than exposing the whole record.
+listed = (item) ->
+  row = detail item
+  group = item.category
+  row.category =
+    _id: group._id
+    name: group.name
+    sortOrder: group.sortOrder
+    createdAt: group.createdAt
+    updatedAt: group.updatedAt
+    __v: group.__v
+  row
+
+share {snapshot, menuItem, detail, listed, dollars}

@@ -1,0 +1,32 @@
+# One open order per customer. Checkout keeps its ID and all its snapshots.
+grab {Model} from '@codecomeup/wardell'
+grab LineItem from './LineItem.mamba'
+
+# Represent an open cart and its eventual paid receipt with the same identity.
+blueprint Order inheritsFrom Model
+  @belongsTo 'user'
+  @boolean 'isPaid', default: no
+  @embedsMany 'lineItems', LineItem
+  @unique ['user'], where: {isPaid: no}
+  @index user: 1, isPaid: 1, updatedAt: -1, _id: -1
+  @timestamps()
+
+  # totalCents sums immutable quotes before converting to dollars.
+  totalCents: ->
+    # Accumulate the quoted subtotal, not the dish's current menu price.
+    add = (sum, line) -> sum + line.subtotal()
+    _.reduce @lineItems, add, 0
+
+  # totalQty counts units, including repeated items on a single line.
+  totalQty: ->
+    # Two of the same dish count as two units despite occupying one line.
+    count = (sum, line) -> sum + line.qty
+    _.reduce @lineItems, count, 0
+
+  # orderId is a short receipt label. Use the full _id for lookups.
+  orderId: -> @_id.slice(-6).toUpperCase()
+
+  # A paid receipt and an empty cart both fail this test.
+  canCheckout: -> not @isPaid and @lineItems.length > 0
+
+share Order

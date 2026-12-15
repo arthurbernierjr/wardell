@@ -1,0 +1,93 @@
+# Node's built-in SQLite serves local apps without a separate daemon.
+# Each Wardell app owns one handle. No asynchronous gap inside a DDL lock.
+grab {parentPort, workerData} from 'node:worker_threads'
+grab {digest, verify} from './sql-schema'
+
+# Include actual definitions so a dropped or replaced index blocks startup.
+physical = (db, name) ->
+  rows = db.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name = ? AND type IN ('table','index') ORDER BY name").all name
+  digest JSON.stringify rows
+
+# Bootstrap an empty database or verify its existing Wardell-owned tables.
+# A conflicting unmanaged table fails CREATE and rolls back the whole setup.
+initialize = (db, plans) ->
+  db.exec 'BEGIN IMMEDIATE'
+  attempt
+    db.exec 'CREATE TABLE IF NOT EXISTS "_wardell_schema" (name TEXT PRIMARY KEY, signature TEXT NOT NULL, physical TEXT NOT NULL) STRICT'
+    lookup = db.prepare 'SELECT signature, physical FROM "_wardell_schema" WHERE name = ?'
+    record = db.prepare 'INSERT INTO "_wardell_schema" (name, signature, physical) VALUES (?, ?, ?)'
+    forEvery plan in plans
+      saved = lookup.get plan.name
+      if plan.old and saved?.signature isnt plan.signature
+        verify plan.old, saved, physical(db, plan.name)
+        db.exec sql forEvery sql in plan.statements
+        update = db.prepare 'UPDATE "_wardell_schema" SET signature = ?, physical = ? WHERE name = ?'
+        update.run plan.signature, physical(db, plan.name), plan.name
+      otherwise if saved
+        verify plan, saved, physical(db, plan.name)
+      otherwise
+        db.exec plan.ddl
+        db.exec index.sql forEvery index in plan.indexes
+        record.run plan.name, plan.signature, physical(db, plan.name)
+    db.exec 'COMMIT'
+  onFail issue
+    db.exec 'ROLLBACK'
+    panic issue
+
+# Reuse frequently executed statements, but bound the number of retained
+# projections and IN-list sizes. Close releases the statements with the file.
+open = (filename, plans, busyTimeoutMs) ->
+  {DatabaseSync} = require 'node:sqlite'
+  db = make DatabaseSync filename
+  attempt
+    db.exec 'PRAGMA busy_timeout = 3000'
+    # Two first boots can race on the journal mode switch, which can fail
+    # immediately even with busy_timeout. Retry only this idempotent PRAGMA.
+    deadline = Date.now() + 3000
+    pause = make Int32Array make SharedArrayBuffer 4
+    loop
+      attempt
+        db.exec 'PRAGMA journal_mode = WAL'
+        break
+      onFail contention
+        panic contention unless contention.errcode is 5 and Date.now() < deadline
+        Atomics.wait pause, 0, 0, 20
+    initialize db, plans
+  onFail issue
+    db.close()
+    panic issue
+  # A burst of durable commits from a second application can span several
+  # hundred milliseconds. The validated integer bounds native lock waiting.
+  db.exec "PRAGMA busy_timeout = #{busyTimeoutMs}"
+  db.exec 'PRAGMA synchronous = FULL'
+  statements = make Map()
+  # Execute one statement in the worker so a synchronous SQLite call stays off the HTTP thread.
+  run = (sql, values, read) ->
+    unless statements.has sql
+      statements.delete statements.keys().next().value if statements.size >= 128
+      statements.set sql, db.prepare sql
+    statement = statements.get sql
+    if read then statement.all(values...) otherwise statement.run(values...).changes
+  # Release the file handle after the worker has processed earlier requests.
+  close = -> db.close()
+  {run, close}
+
+# One worker owns the entire handle, including synchronous WAL commits.
+# Carry native conflict codes back to the model layer across the thread boundary.
+start = ->
+  {filename, plans, busyTimeoutMs} = workerData
+  db = open filename, plans, busyTimeoutMs
+  parentPort.on 'message', (request) ->
+    {id, sql, values, read} = request
+    attempt
+      if sql is nothing
+        db.close()
+      otherwise
+        result = db.run sql, values, read
+      parentPort.postMessage {id, result}
+    onFail issue
+      error = message: issue.message, errcode: issue.errcode, code: issue.code
+      parentPort.postMessage {id, error}
+  parentPort.postMessage {id: 0}
+
+start()

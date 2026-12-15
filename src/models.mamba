@@ -1,0 +1,186 @@
+# Wardell model instances hold typed fields and blueprint methods. They never
+# open connections. A single model definition can serve several applications.
+grab credentials from './credentials'
+grab {collectionFor} from './bindings'
+grab {declare, index, unique, timestamps, schemaFor, checkRange, scalar, portableText} from './schema'
+
+# Convert timestamps to stable JSON strings, including dates from a database.
+instant = (value) ->
+  return value.toISOString() if value areYouA Date
+  unless typeof value is 'string' or Number.isFinite value
+    panic make TypeError 'Expected a timestamp'
+  (make Date value).toISOString()
+
+# Copy only the named scalar columns of a quote. A later menu edit cannot
+# change the embedded price. Convert dates before freezing the result.
+quote = (field, value) ->
+  unless value and typeof value is 'object' and not Array.isArray value
+    panic make TypeError "Expected a snapshot for #{field.name}"
+  result = {}
+  forEvery key in field.fields when Object.prototype.propertyIsEnumerable.call value, key
+    entry = value[key]
+    if typeof entry is 'string' and not portableText entry
+      panic make TypeError "Invalid snapshot text for #{key}"
+    if entry areYouA Date
+      entry = instant entry
+    otherwise if entry exists and typeof entry not in ['string', 'boolean'] and not Number.isFinite entry
+      panic make TypeError "Expected a scalar snapshot field #{key}"
+    result[key] = entry
+  Object.freeze result
+
+# Preserve model methods on embedded rows. Always allocate a new array.
+children = (field, values) ->
+  panic make TypeError "Expected an array for #{field.name}" unless Array.isArray values
+  Child = field.model
+  values.map (value) -> if value areYouA Child then value otherwise make Child value
+
+# Initial construction checks supplied types. Bounds are a separate operation
+# for writes. Only explicit relation queries populate virtual hasMany fields.
+populate = (record, schema, values) ->
+  unless values and typeof values is 'object' and not Array.isArray values
+    panic make TypeError "Expected values for #{schema.name}"
+  forEvery key in Object.keys values
+    if key in ['_id', '__v']
+      record[key] = values[key]
+    otherwise unless (schema.timestamps and key in ['createdAt', 'updatedAt']) or Object.hasOwn(schema.fields, key)
+      panic make TypeError "Unknown field #{schema.name}.#{key}"
+  forEvery field in schema.columns
+    name = field.name
+    value = if Object.hasOwn values, name then values[name] otherwise missing
+    value = field.default if value is missing
+    if field.kind is 'password'
+      # Keep credentials out of object spreads, JSON, and enumerable fields,
+      # even when a password is first assigned after construction.
+      Object.defineProperty record, name, writable: yes, value: missing
+    if field.kind is 'embedsMany'
+      record[name] = if value is missing then [] otherwise children field, value
+    otherwise if value isnt missing
+      panic make TypeError "Virtual relation #{name} cannot be assigned" if field.kind is 'hasMany'
+      consider field.kind
+        when 'snapshot' then record[name] = quote field, value
+        when 'belongsTo' then record[name] = value
+        otherwise record[name] = scalar field, value
+  if schema.timestamps
+    created = if Object.hasOwn values, 'createdAt' then values.createdAt otherwise Date.now()
+    record.createdAt = instant created
+    record.updatedAt = if Object.hasOwn values, 'updatedAt' then instant values.updatedAt otherwise record.createdAt
+  record
+
+# Validate a pending edit, including each embedded line. This step never
+# performs I/O and cannot check uniqueness across other records.
+validate = (record) ->
+  forEvery field in schemaFor(record.constructor).columns
+    name = field.name
+    value = record[name]
+    if field.kind is 'hasMany' and value isnt missing
+      panic make TypeError "Virtual relation #{name} cannot be assigned"
+    if field.kind is 'embedsMany'
+      panic make TypeError "Expected an array for #{name}" unless Array.isArray value
+      forEvery row in value
+        panic make TypeError "Invalid embedded record in #{name}" unless row areYouA field.model
+        validate row
+    otherwise if value isnt missing and field.kind not in ['belongsTo', 'hasMany']
+      if field.kind is 'snapshot'
+        record[name] = quote field, value
+      otherwise
+        checked = scalar field, value
+        checkRange field, checked
+        record[name] = checked
+  record
+
+# Model is the persistence-facing base. For example, define @integer 'qty',
+# default: 1 on a child and call make Line() to receive an independent value.
+blueprint Model
+  # Make a detached instance such as make Line qty: 2. Construction does not insert it.
+  constructor: (values) ->
+    values = {} if values is missing
+    populate @, schemaFor(@constructor), values
+
+  # Static declarations always target the receiving child, never the parent.
+  @schema: -> schemaFor @
+  # Declare @text 'title', trim: yes to remove surrounding space before validation.
+  @text: (name, options) -> declare @, 'text', name, options
+  # Use @email 'email', normalize: yes for consistent lookups. Validate input separately.
+  @email: (name, options) -> declare @, 'email', name, options
+  # Declare @password 'digest' to omit it from JSON. This declaration alone does not hash.
+  @password: (name, options) -> declare @, 'password', name, options
+  # Use @integer 'cents', min: 0 for money without floating-point rounding.
+  @integer: (name, options) -> declare @, 'integer', name, options
+  # Use @boolean 'paid', default: no so absent and false have clear meanings.
+  @boolean: (name, options) -> declare @, 'boolean', name, options
+  # Copy a price at purchase, e.g. @snapshot 'item', fields: ['price'].
+  @snapshot: (name, options) -> declare @, 'snapshot', name, options
+  # Declare an ID reference, e.g. @belongsTo 'category', model: 'Category'.
+  @belongsTo: (name, options) -> declare @, 'belongsTo', name, options
+  # Add a virtual inverse, e.g. @hasMany 'items', model: 'Item', foreignKey: 'category'.
+  @hasMany: (name, options) -> declare @, 'hasMany', name, options
+  # Own ordered child records inside the parent, e.g. @embedsMany 'lines', Line.
+  @embedsMany: (name, child) ->
+    unless typeof child is 'function' and child.prototype areYouA Embedded
+      panic make TypeError "Expected an Embedded blueprint for #{name}"
+    declare @, 'embedsMany', name, model: child
+  # Enforce one tuple such as @unique ['owner', 'slug'] across records.
+  @unique: (keys, options) -> unique @, keys, options
+  # Describe an access path such as @index {createdAt: -1} without imposing uniqueness.
+  @index: (keys) -> index @, keys
+  # Call @timestamps() to opt in to managed creation and modification instants.
+  @timestamps: -> timestamps @
+
+  # Call order.validate() before a write to check edited values and bounds.
+  validate: -> validate @
+
+  # Call touch after a successful edit. The optional clock makes tests deterministic.
+  touch: (now = Date.now()) ->
+    panic make Error 'Declare timestamps before calling touch' unless schemaFor(@constructor).timestamps
+    @updatedAt = instant now
+    @
+
+# Static methods are copied by MambaScript when extending Model. Resolve the
+# collection on every call so parallel requests can use the same blueprint.
+dispatch = (operation) ->
+  (args...) ->
+    table = collectionFor @
+    table[operation] args...
+
+operations = ['create', 'find', 'findOne', 'where', 'withRelation', 'select', 'all', 'update', 'delete', 'findOrCreate', 'upsert', 'revise']
+Model[name] = dispatch name forEvery name in operations
+
+# Embedded records belong to a parent. They have no independent collection.
+blueprint Embedded inheritsFrom Model
+
+# Account subclasses inherit credential operations. User.register hashes the
+# password before insertion. Authenticate returns the verified model or null.
+blueprint Account inheritsFrom Model
+  # Use User.register details for a credential-aware insert instead of storing clear text.
+  @register: (details) -> credentials.register @, details
+  # Use User.authenticate details to obtain the verified model or a failed lookup.
+  @authenticate: (details) -> credentials.authenticate @, details
+  # Map User.duplicate(issue, 'email') to a conflict only for that single unique key.
+  @duplicate: (issue, field) -> credentials.duplicate issue, field
+
+# Build one frozen lookup per application, including referenced child schemas.
+# Refuse ambiguous names or embedding cycles before starting a listener.
+catalog = (models = []) ->
+  panic make TypeError 'Expected a models array' unless Array.isArray models
+  entries = {}
+  visiting = make Set()
+  # Visit embedded children while tracking ancestors. Recursive embedding would never terminate.
+  collect = (owner) ->
+    if visiting.has owner then panic make Error "Circular embedding in #{owner.name}"
+    definition = schemaFor owner
+    if Object.hasOwn entries, owner.name
+      panic make Error "Duplicate model #{owner.name}" unless entries[owner.name] is definition
+      return
+    visiting.add owner
+    forEvery field in definition.columns when field.kind is 'embedsMany'
+      collect field.model
+    visiting.delete owner
+    Object.defineProperty entries, owner.name, value: definition, enumerable: yes
+  forEvery owner in models
+    unless typeof owner is 'function' and owner.prototype areYouA Model and owner isnt Embedded and not (owner.prototype areYouA Embedded)
+      panic make TypeError 'Expected a top-level Model blueprint'
+    panic make Error "Duplicate model #{owner.name}" if Object.hasOwn entries, owner.name
+    collect owner
+  Object.freeze entries
+
+share {Model, Embedded, Account, catalog}

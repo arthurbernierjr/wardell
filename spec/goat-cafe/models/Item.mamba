@@ -1,0 +1,16 @@
+# Store the current price in cents. Historical receipts use their own copy.
+grab {Model} from '@codecomeup/wardell'
+
+# Store the live menu price independently of the quotes on existing orders.
+blueprint Item inheritsFrom Model
+  @text 'name'
+  @text 'emoji'
+  @belongsTo 'category'
+  @integer 'priceCents', min: 0, max: 1000000
+  @unique ['category', 'name']
+  @timestamps()
+
+  # price converts a burger priced at 595 cents to 5.95 dollars.
+  price: -> @priceCents / 100
+
+share Item

@@ -1,0 +1,47 @@
+# Build one isolated cafe per call. Only a local cafe without a database
+# may use an ephemeral key or seed its menu automatically.
+grab {application, env} from '@codecomeup/wardell'
+grab {memory, configured} from '@codecomeup/wardell/data'
+grab {bearer} from '@codecomeup/wardell/auth'
+grab api from './routes/api.mamba'
+grab seed from './database/seed.mamba'
+grab User from './models/User.mamba'
+grab Category from './models/Category.mamba'
+grab Item from './models/Item.mamba'
+grab Order from './models/Order.mamba'
+
+# Compose one cafe with its own settings, database and frontend directory.
+createCafe = (settings = process.env, directory = 'public') ->
+  config = env settings
+  local = config.get('NODE_ENV') in ['test', 'development']
+  store = configured config
+  temporary = local and not store
+  unless store or temporary
+    panic make Error 'Configure MONGO_URI, POSTGRES_URI or SQLITE_FILE before starting Goat Cafe'
+  database = store orElse memory()
+  signing = if temporary then config.secretOrTemporary 'SECRET' otherwise config.required 'SECRET'
+
+  auth = bearer
+    key: signing
+    lifetime: '24h'
+    account: User
+    subject: 'user._id'
+    unauthorized: 'Unauthorized You Shall Not Pass'
+
+  app = application
+    port: config.port()
+    database: database
+    models: [User, Category, Item, Order]
+    auth: auth
+    validationStatus: 400
+    authThrottle: ['/api/users', '/api/users/login']
+
+  app.seed seed, onBoot: temporary
+  app.mount api
+  if config.get('WARDELL_KOFU') is 'yes'
+    app.kofu root: __dirname
+  otherwise
+    app.frontend directory, fallback: 'index.html', except: '/api'
+  app
+
+share createCafe

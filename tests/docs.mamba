@@ -1,0 +1,113 @@
+# Check links and strictly compile every documented MambaScript fence.
+# Run complete lessons in disposable storage. Excerpts stay compile-only.
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab {tmpdir} from 'node:os'
+grab {join, resolve, dirname} from 'node:path'
+grab {Script} from 'node:vm'
+grab compiler from 'mambascript'
+
+root = resolve __dirname, '..'
+pages = ['README.md', 'starter/README.md', 'starter/kofu/README.md', 'spec/goat-cafe/README.md']
+pages.push 'docs/' + name forEvery name in fs.readdirSync(join(root, 'docs')) when name.endsWith '.md'
+snippets = make Map()
+count = 0
+
+# A stale anchor can be as confusing as a missing page. Check headings for
+# the local Markdown references used in the guides.
+links = (file, text) ->
+  matches = Array.from text.matchAll /\]\(([^)]+)\)/g
+  forEvery match in matches when not /^https?:/.test match[1]
+    [target, anchor] = match[1].split '#'
+    path = if target then resolve(dirname(file), target) otherwise file
+    assert.ok fs.existsSync(path), "Missing link #{match[1]} in #{file}"
+    if anchor
+      lines = fs.readFileSync(path, 'utf8').split '\n'
+      headings = lines.filter (line) -> line.startsWith '#'
+      slugs = headings.map (line) -> line.toLowerCase().replace(/[^a-z0-9 -]/g, '').trim().replaceAll(' ', '-')
+      assert.ok slugs.includes(anchor), "Missing heading #{match[1]} in #{file}"
+  return
+
+# Parse with each backend and compare the generated program, then check
+# that Node accepts it as CommonJS. This never executes a partial snippet.
+compile = (source, filename, parser) ->
+  tree = compiler.parse source, {raw: yes, filename, inputSource: filename, parser, optimise: yes, typeCheck: 'error'}
+  output = compiler.js compiler.compile(tree, {bare: yes, modules: 'cjs'})
+  make Script "(function(require, module, exports){\n#{output}\n})", {filename}
+  output
+
+forEvery page in pages
+  file = join root, page
+  text = fs.readFileSync file, 'utf8'
+  links file, text
+  blocks = Array.from text.matchAll /^```(mamba|coffee|mambascript)\n([\s\S]*?)^```$/gm
+  snippets.set page, blocks.map (match) -> match[2]
+  forEvery block, index in blocks
+    label = "#{page} block #{index + 1}"
+    assert.equal compile(block[2], label, 'fast'), compile(block[2], label, 'peg'), label
+    count += 1
+
+# Replace the open-ended start line with an equivalent client that owns
+# the loopback server and cleans it up after the documented interactions.
+requestTests = """
+  grab {client} from '@codecomeup/wardell/testing'
+  grab assert from 'node:assert/strict'
+  http = waitForIt client app
+  """
+login = """
+  attempt
+    data = {email: 'READER@example.com', password: randomBytes(18).toString('hex')}
+    waitForIt http.get('/me').expect 401
+    waitForIt http.post('/join', data).expect 200
+    waitForIt http.post('/join', data).expect 409
+    token = waitForIt http.post('/login', data).expect 200
+    profile = waitForIt http.bearer(token).get('/me').expect 200
+    assert.equal profile.email, 'reader@example.com'
+  regardless
+    waitForIt http.close()
+  """
+route = """
+  attempt
+    item = waitForIt http.get('/api/shops/main/items/42?extra=pickle&extra=onion').expect 200
+    assert.deepEqual item, {name: 'Hamburger', shop: 'main', extras: ['pickle', 'onion']}
+    waitForIt http.get('/api/shops/main/items/43').expect 404
+  regardless
+    waitForIt http.close()
+  """
+
+# Use a fresh process per example. The temporary symlink resolves the
+# package under development. Installed tarball checks run separately.
+exercise = ->
+  cwd = fs.mkdtempSync join(tmpdir(), 'wardell-docs-')
+  attempt
+    scope = join cwd, 'node_modules/@codecomeup'
+    fs.mkdirSync scope, recursive: yes
+    fs.symlinkSync root, join(scope, 'wardell'), 'dir'
+    # Run the documented source as a user would, checking its observable output.
+    run = (name, extra) ->
+      source = snippets.get("docs/#{name}.md")[0]
+      if extra
+        assert.ok source.includes 'present waitForIt app.start()'
+        source = source.replace 'present waitForIt app.start()', requestTests + '\n' + extra
+      file = join cwd, name + '.mamba'
+      fs.writeFileSync file, source
+      command = join root, 'node_modules/.bin/mamba'
+      execFileSync(process.execPath, [command, '--strict', file], {cwd, encoding: 'utf8', timeout: 20000}).trim()
+    assert.equal run('boot'), 'development\n3000'
+    assert.equal run('memory'), '1\ntrue'
+    assert.deepEqual JSON.parse(run 'input'), {itemId: 'abcdef0123456789abcdef01', newQty: 0}
+    assert.match run('models'), /^595\n/
+    assert.match run('relations'), /Sandwiches/
+    run 'auth', login
+    run 'routing', route
+    forEvery name in ['reference', 'testing']
+      assert.match run(name), /pass 1/
+    book = run 'sql'
+    assert.match book, /Computer Power and Human Reason/
+    assert.equal run('sql'), book
+  regardless
+    fs.rmSync cwd, recursive: yes, force: yes
+
+exercise()
+present "PASS #{pages.length} Markdown files, #{count} code blocks on both parsers, 10 executed guides"

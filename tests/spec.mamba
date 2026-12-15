@@ -1,0 +1,85 @@
+# Check both parsers and run the real cafe blueprints against the built package.
+grab {application} from '@codecomeup/wardell'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab Line from '../spec/goat-cafe/models/LineItem.mamba'
+grab Order from '../spec/goat-cafe/models/Order.mamba'
+grab views from '../spec/goat-cafe/views/menu.mamba'
+grab {receipt} from '../spec/goat-cafe/views/receipt.mamba'
+grab assert from 'node:assert/strict'
+grab {readFileSync, readdirSync} from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {Script} from 'node:vm'
+grab compiler from 'mambascript'
+
+root = resolve __dirname, '../spec/goat-cafe'
+
+# Select hand-written sources only, never a dependency or generated build.
+sources = (folder) ->
+  files = []
+  forEvery entry in readdirSync(folder, {withFileTypes: yes})
+    file = join folder, entry.name
+    if entry.isDirectory()
+      files.push sources(file)...
+    otherwise if entry.name.endsWith '.mamba'
+      files.push file
+  files.sort()
+
+# Compile from source, fail type errors and validate the emitted JS as a module body.
+compile = (file, parser) ->
+  input = readFileSync file, 'utf8'
+  tree = compiler.parse input, {raw: yes, filename: file, inputSource: file, parser, optimise: yes, typeCheck: 'error'}
+  output = compiler.js compiler.compile(tree, {bare: yes, modules: 'cjs'})
+  make Script "(function(require, module, exports){\n#{output}\n})", {filename: file}
+  output
+
+# Check metadata and a historical receipt using the same blueprints as HTTP.
+probe = ->
+  app = application models: [User, Category, Item, Order]
+  tables = app.models()
+  assert.deepEqual Object.keys(tables).sort(), ['Category', 'Item', 'LineItem', 'Order', 'User']
+  assert.deepEqual Object.keys(tables.User.fields), ['name', 'email', 'password', 'orders']
+  assert.deepEqual Object.keys(tables.Category.fields), ['name', 'sortOrder', 'items']
+  assert.equal tables.Order.fields.lineItems.model, Line
+  assert.deepEqual tables.Order.indexes[0], {keys: {user: 1}, unique: yes, where: {isPaid: no}}
+  assert.deepEqual tables.Order.indexes[1].keys, {user: 1, isPaid: 1, updatedAt: -1, _id: -1}
+  assert.deepEqual tables.Item.indexes[0].keys, {category: 1, name: 1}
+  assert.equal tables.Item.indexes[0].unique, yes
+  assert.equal tables.User.indexes[0].keys.email, 1
+  assert.equal tables.Category.indexes[0].keys.name, 1
+  burger = make Item name: 'Hamburger', priceCents: 595
+  taco = make Item name: 'Taco', priceCents: 195
+  assert.equal burger.price(), 5.95
+  lines = [
+    make Line qty: 2, item: views.snapshot burger
+    make Line item: views.snapshot taco
+  ]
+  order = make Order _id: '012345abcdef', lineItems: lines
+  burger.priceCents = 800
+  assert.equal order.canCheckout(), yes
+  bill = receipt order
+  assert.equal bill.totalQty, 3
+  assert.equal bill.orderTotal, 13.85
+  assert.equal bill.orderId, 'ABCDEF'
+  assert.equal bill.lineItems[0].item.price, 5.95
+  order.isPaid = yes
+  assert.equal order.canCheckout(), no
+  assert.equal order.validate(), order
+
+# Include the starter and build tools so all shipped MambaScript is checked.
+verify = ->
+  target = sources root
+  framework = sources resolve(__dirname, '../src')
+  assert.equal target.length, 17
+  helpers = sources(__dirname).concat sources(resolve(__dirname, '../examples'))
+  forEvery dir in ['starter', 'tools']
+    helpers = helpers.concat sources(resolve(__dirname, '..', dir))
+  forEvery file in target.concat framework, helpers
+    fast = compile file, 'fast'
+    peg = compile file, 'peg'
+    assert.equal fast, peg, "Parser mismatch in #{file}"
+  probe()
+  present "PASS · #{target.length} target files, #{framework.length} runtime and #{helpers.length} supporting files, strict parser parity, isolated blueprint declarations and receipt behavior"
+
+verify()

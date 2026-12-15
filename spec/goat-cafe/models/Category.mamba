@@ -1,0 +1,11 @@
+# Category controls the menu order independently of dish names.
+grab {Model} from '@codecomeup/wardell'
+
+# Group menu entries by a named section with an explicit display order.
+blueprint Category inheritsFrom Model
+  @text 'name', unique: yes
+  @integer 'sortOrder', min: 0
+  @hasMany 'items'
+  @timestamps()
+
+share Category

@@ -1,0 +1,29 @@
+# A receipt is the public representation of an order. Add integer cents first, then convert once for display. The six-character receipt label is convenient for customers. The full ID remains the database identity.
+grab {menuItem, dollars} from './menu.mamba'
+
+# Combine the stored quote and quantity to show a single line's subtotal.
+printLine = (line) ->
+  _id: line._id
+  id: line._id
+  qty: line.qty
+  item: menuItem line.item
+  extPrice: dollars line.subtotal()
+  createdAt: line.createdAt
+  updatedAt: line.updatedAt
+
+# Build the receipt from saved lines so a menu change cannot alter yesterday's bill.
+receipt = (order) ->
+  lines = order.lineItems
+  _id: order._id
+  id: order._id
+  __v: order.__v
+  user: order.user
+  isPaid: order.isPaid
+  orderId: order.orderId()
+  lineItems: _.map lines, printLine
+  totalQty: order.totalQty()
+  orderTotal: dollars order.totalCents()
+  createdAt: order.createdAt
+  updatedAt: order.updatedAt
+
+share {receipt}

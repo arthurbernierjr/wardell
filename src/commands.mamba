@@ -1,0 +1,138 @@
+# Project commands operate on the caller's working directory. Compiler and
+# testing tools resolve from the installed package, including nested installs.
+grab fs from 'node:fs'
+grab path from 'node:path'
+grab {spawn} from 'node:child_process'
+grab {once} from 'node:events'
+grab {Script} from 'node:vm'
+
+# Collect regular MambaScript files in a stable order. Never recurse through
+# linked directories, installed packages or generated output.
+sources = (location, tests) ->
+  pattern = if tests then /\.(spec|test)\.mamba$/ otherwise /\.mamba$/
+  files = []
+  # Descend from each argument, e.g. tests, visiting source files in a stable order.
+  visit = (file) ->
+    stats = fs.lstatSync file
+    if stats.isDirectory()
+      forEvery name in fs.readdirSync(file).sort()
+        continue if name.startsWith('.') or name in ['node_modules', 'dist', 'coverage']
+        visit path.join(file, name)
+    otherwise if stats.isFile() and pattern.test file
+      files.push file
+    return
+  unless fs.existsSync location
+    panic make Error "Cannot find #{location}. Run this command from the app directory or supply a path."
+  visit path.resolve location
+  unless files.length
+    suffix = if tests then '.spec.mamba or .test.mamba' otherwise '.mamba'
+    panic make Error "No #{suffix} files found in #{location}"
+  files
+
+# Compile without running the program. Report every broken file in one pass.
+check = (location) ->
+  compiler = require 'mambascript'
+  files = sources location, no
+  failures = 0
+  forEvery file in files
+    name = path.relative process.cwd(), file
+    attempt
+      text = fs.readFileSync file, 'utf8'
+      tree = compiler.parse text, {raw: yes, filename: name, inputSource: name, typeCheck: 'error'}
+      output = compiler.js compiler.compile(tree, {bare: yes, modules: 'cjs'})
+      make Script "(function(require, module, exports){\n#{output}\n})", filename: name
+    onFail issue
+      failures += 1
+      console.error if issue.message.startsWith(name) then issue.message otherwise "#{name}: #{issue.message}"
+  if failures
+    label = if failures is 1 then 'file' otherwise 'files'
+    panic make Error "#{failures} #{label} failed strict compilation"
+  label = if files.length is 1 then 'file' otherwise 'files'
+  present "Checked #{files.length} MambaScript #{label}"
+
+# No shell or global executable. Forward termination to the child and keep
+# the child's exit status so failed tests also fail a CI job.
+child = (args, settings) ->
+  worker = spawn process.execPath, args, env: settings, stdio: 'inherit'
+  # Forward a terminal interrupt so a test worker can clean up its listeners.
+  interrupt = -> worker.kill 'SIGINT'
+  # Pass process shutdown through to the child instead of leaving an orphan.
+  terminate = -> worker.kill 'SIGTERM'
+  process.once 'SIGINT', interrupt
+  process.once 'SIGTERM', terminate
+  attempt
+    [code, signal] = waitForIt once worker, 'close'
+    if code exists then process.exitCode = code
+    otherwise process.exitCode = if signal is 'SIGINT' then 130 otherwise 143
+  regardless
+    process.off 'SIGINT', interrupt
+    process.off 'SIGTERM', terminate
+
+# Isolate test files in Node's own runner. A caller's database and signing
+# key must not turn a local suite into a production client by accident.
+runTests = (location) ->
+  files = sources location, yes
+  settings = Object.assign {}, process.env, NODE_ENV: 'test', MAMBA_TYPECHECK: 'error'
+  thanos settings[key] forEvery key in ['MONGO_URI', 'SQLITE_FILE', 'POSTGRES_URI', 'SECRET', 'PORT', 'NODE_TEST_CONTEXT']
+  settings.KOFU_ORIGIN = 'http://127.0.0.1:3000'
+  settings.KOFU_SESSION_KEY = require('node:crypto').randomBytes(32).toString 'hex'
+  args = ['--require', require.resolve('mambascript/register'), '--test']
+  child args.concat(files), settings
+
+# Watch the app and the modules Node actually loaded. Each restart runs the
+# same start command and therefore uses the same startup and signal handling.
+develop = (file) ->
+  settings = Object.assign {}, process.env, NODE_ENV: 'development'
+  if fs.existsSync('main.mamba') and fs.existsSync('client.mamba')
+    return require('./development').developPages [path.join(__dirname, 'wardell.js'), 'start', '--app', file], settings
+  child ['--watch', '--watch-preserve-output', path.join(__dirname, 'wardell.js'), 'start', '--app', file], settings
+
+# Bind only after the factory's configuration and startup seed have passed.
+# Allow SIGINT and SIGTERM to finish pending responses and close the store.
+serve = (app) ->
+  # Drain the running server on a signal and report a failed shutdown to the shell.
+  stop = ->
+    attempt
+      waitForIt app.stop()
+    onFail
+      console.error 'Wardell could not complete shutdown.'
+      process.exitCode = 1
+  process.once 'SIGINT', stop
+  process.once 'SIGTERM', stop
+  address = waitForIt app.start()
+  return unless app.status() is 'listening'
+  host = if address.family is 'IPv6' then "[#{address.address}]" otherwise address.address
+  present "Wardell listening at http://#{host}:#{address.port}"
+
+# Use one app factory across routes, seed and start. Always release an offline
+# connection, even when an application seed reports a failure.
+applicationCommand = (command, file, json) ->
+  unless file.endsWith('.mamba') and fs.existsSync(file) and fs.statSync(file).isFile()
+    panic make Error "Expected a MambaScript app factory at #{file}. Use --app <file.mamba>."
+  return develop file if command is 'dev'
+  process.env.MAMBA_TYPECHECK = 'error'
+  require 'mambascript/register'
+  createApp = require path.resolve(file)
+  unless typeof createApp is 'function'
+    panic make Error "Expected #{file} to export a factory with share createApp"
+  app = waitForIt createApp process.env
+  forEvery method in ['start', 'stop', 'routes', 'runSeed', 'status']
+    unless typeof app?[method] is 'function'
+      panic make Error "The factory in #{file} must return a Wardell application"
+  return serve app if command is 'start'
+  attempt
+    if command is 'seed'
+      waitForIt app.runSeed()
+      present 'Seed completed.'
+    otherwise
+      routes = app.routes()
+      if json
+        present JSON.stringify routes
+      otherwise
+        forEvery route in routes
+          access = if route.authenticated then 'authenticated' otherwise 'no auth group'
+          present "#{route.method.padEnd 7} #{route.path}  #{access}"
+  regardless
+    waitForIt app.stop()
+
+share {check, runTests, applicationCommand}

@@ -1,0 +1,27 @@
+# Use an explicit in-memory app so tests never write to your notes database.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {client} from '@codecomeup/wardell/testing'
+grab createApp from '../app.mamba'
+
+# Open a clean application per test and register cleanup before making a request.
+open = (t) ->
+  http = waitForIt client createApp NODE_ENV: 'test'
+  t.after -> http.close()
+  http
+
+# Follow a note through validation, storage and the public list.
+test 'the first note is seeded and a new title is trimmed', (t) ->
+  http = waitForIt open t
+  note = waitForIt http.post('/api/notes', {title: '  Learn Wardell  '}).expect 201
+  assert.equal note.title, 'Learn Wardell'
+  notes = waitForIt http.get('/api/notes').expect 200
+  assert.deepEqual _.pluck(notes, 'title'), ['Learn Wardell', 'Write my first Wardell route']
+  assert.equal notes[0].id, note.id
+
+# Invalid input and duplicate titles must leave the original note alone.
+test 'blank and duplicate titles are rejected', (t) ->
+  http = waitForIt open t
+  waitForIt http.post('/api/notes', {title: '  '}).expect 400
+  waitForIt http.post('/api/notes', {title: 'Write my first Wardell route'}).expect 409
+  assert.equal (waitForIt http.get('/api/notes').expect 200).length, 1

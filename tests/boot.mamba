@@ -1,0 +1,194 @@
+# Verify the public boot API using isolated configuration, local listeners
+# and a disposable build tree. Never inherit a developer's cafe settings.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync} from 'node:fs'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {application, env, input, problem} from '@codecomeup/wardell'
+grab createCafe from '../spec/goat-cafe/app.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+
+# A config snapshot ignores inherited properties and subsequent edits.
+test 'settings are captured once and required credentials keep significant spaces', ->
+  settings = Object.create {TOKEN: 'inherited'}
+  settings.KEY = ' local '
+  settings.PORT = '65535'
+  config = env settings
+  settings.KEY = 'edited'
+  assert.equal config.required('KEY'), ' local '
+  assert.equal config.port(), 65535
+  assert.equal config.port('OTHER', 8080), 8080
+  assert.equal config.get('TOKEN', 'default'), 'default'
+  assert.throws (-> config.required 'TOKEN'), /TOKEN/
+  assert.throws (-> config.get ''), /variable name/
+  assert.throws (-> env({KEY: '  '}).required 'KEY'), /KEY/
+  forEvery value in ['', '-1', '12abc', '2e2', '1.5', '65536', 123]
+    assert.throws (-> env({PORT: value}).port()), /PORT/
+
+# Local signing keys live as long as the snapshot. Persistent cafes must
+# supply their credentials even when the environment says development.
+test 'temporary keys are scoped and the cafe fails closed outside local mode', ->
+  config = env NODE_ENV: 'test'
+  key = config.secretOrTemporary 'SECRET'
+  assert.match key, /^[a-f0-9]{64}$/
+  assert.equal config.secretOrTemporary('SECRET'), key
+  assert.notEqual config.secretOrTemporary('OTHER'), key
+  assert.notEqual env({NODE_ENV: 'test'}).secretOrTemporary('SECRET'), key
+  assert.throws (-> env({}).secretOrTemporary 'KEY'), /KEY/
+  assert.throws (-> createCafe {}), /MONGO_URI/
+  assert.throws (-> createCafe NODE_ENV: 'production'), /MONGO_URI/
+  assert.throws (-> createCafe NODE_ENV: 'development', MONGO_URI: 'mongodb://localhost/cafe'), /SECRET/
+  assert.throws (-> createCafe NODE_ENV: 'test', PORT: '9000bad'), /PORT/
+
+# A listener restart must preserve edits and separate application instances.
+test 'the real cafe populates a fresh memory store exactly once', (t) ->
+  cafe = createCafe NODE_ENV: 'development'
+  t.after -> cafe.stop()
+  table = cafe.collection Item
+  assert.equal (waitForIt table.all()).length, 0
+  waitForIt cafe.start()
+  assert.equal (waitForIt table.all()).length, 22
+  burger = waitForIt table.findOne name: 'Hamburger'
+  waitForIt table.update burger._id, priceCents: 800
+  waitForIt cafe.stop()
+  waitForIt cafe.start()
+  assert.equal (waitForIt table.find burger._id).priceCents, 800
+  other = createCafe NODE_ENV: 'test'
+  assert.equal (waitForIt other.collection(Item).all()).length, 0
+
+# Hold a seed open until the test explicitly releases it. No timing sleeps.
+test 'a shared boot waits for seed success and retries failed setup', (t) ->
+  app = application()
+  t.after -> app.stop()
+  attempts = 0
+  gate = Promise.withResolvers()
+  # Create fresh state for each startup sequence to expose accidental reuse.
+  setup = ->
+    attempts += 1
+    panic make Error 'unfinished' if attempts is 1
+    gate.promise
+  app.seed setup, onBoot: yes
+  waitForIt assert.rejects app.start(), /unfinished/
+  assert.equal app.status(), 'idle'
+  first = app.start()
+  assert.equal first, app.start()
+  assert.equal app.status(), 'starting'
+  gate.resolve()
+  waitForIt first
+  assert.equal attempts, 2
+  waitForIt assert.rejects app.runSeed(), /listener/
+
+# Explicit seeds can run before boot. A duplicate in-flight request shares
+# work, but a later invocation is a deliberate request to refresh the data.
+test 'offline setup shares work, blocks startup and drains on stop', (t) ->
+  app = application()
+  t.after -> app.stop()
+  waitForIt assert.rejects app.runSeed(), /Register/
+  assert.throws (-> app.seed (-> yes), onBoot: 'false'), /boolean/
+  gate = Promise.withResolvers()
+  calls = 0
+  # Track the first seed callback across overlapping callers.
+  work = ->
+    calls += 1
+    gate.promise
+  app.seed work, onBoot: yes
+  assert.throws (-> app.seed work), /one seed/
+  task = app.runSeed()
+  assert.equal task, app.runSeed()
+  assert.equal app.status(), 'seeding'
+  waitForIt assert.rejects app.start(), /seed/
+  pending = app.stop()
+  gate.resolve 'done'
+  assert.equal (waitForIt task), 'done'
+  waitForIt pending
+  assert.equal app.status(), 'idle'
+  waitForIt app.start()
+  assert.equal calls, 1
+  waitForIt app.stop()
+  waitForIt app.runSeed()
+  assert.equal calls, 2
+
+# Explicit setup is opt-in. A failed offline attempt leaves the app reusable.
+test 'registering a manual seed never runs it on boot', (t) ->
+  app = application()
+  t.after -> app.stop()
+  calls = 0
+  # Control completion of the pending operation while startup state changes.
+  work = ->
+    calls += 1
+    panic make Error 'retry' if calls is 1
+  app.seed work
+  waitForIt app.start()
+  assert.equal calls, 0
+  waitForIt app.stop()
+  waitForIt assert.rejects app.runSeed(), /retry/
+  assert.equal app.status(), 'idle'
+  waitForIt app.runSeed()
+  assert.equal calls, 2
+
+# The HTTP layer may choose 422 for schema errors without remapping malformed
+# JSON, explicit problems or the transport's own error codes.
+test 'validationStatus applies only to reader errors', (t) ->
+  assert.throws (-> application validationStatus: 200), /validationStatus/
+  app = application validationStatus: 422
+  t.after -> app.stop()
+  fields = input.object count: input.integer()
+  app.post '/items', (ctx) -> ctx.body fields
+  app.post '/bad', -> panic problem 400, 'Bad request'
+  address = waitForIt app.start()
+  # Submit the real request body to the running application.
+  send = (path, body) ->
+    headers = 'Content-Type': 'application/json'
+    response = waitForIt fetch "http://127.0.0.1:#{address.port}#{path}", {method: 'POST', headers, body}
+    waitForIt response.json()
+    response.status
+  assert.equal (waitForIt send '/items', '{}'), 422
+  assert.equal (waitForIt send '/items', '{'), 400
+  assert.equal (waitForIt send '/bad', '{}'), 400
+
+# Exercise real files, a deliberately missing build, explicit routes, reserved
+# prefixes and a symlink whose destination is outside the build.
+test 'only visible files and eligible HTML navigations reach the browser build', (t) ->
+  base = mkdtempSync join(tmpdir(), 'wardell-frontend-')
+  root = join base, 'public'
+  app = application()
+  t.after ->
+    waitForIt app.stop()
+    rmSync base, recursive: yes, force: yes
+  assert.throws (-> app.frontend root, fallback: '../secret.html'), /relative HTML/
+  assert.throws (-> app.frontend root, except: '/'), /exclusion/
+  app.frontend root, fallback: 'index.html', except: ['/api', '/internal']
+  assert.throws (-> app.frontend root), /one frontend/
+  app.get '/data', -> answer: 42
+  address = waitForIt app.start()
+  # Vary Accept and method to distinguish a page fallback from an asset or API miss.
+  get = (url, accept = 'text/html', method = 'GET') ->
+    response = waitForIt fetch "http://127.0.0.1:#{address.port}#{url}", {method, headers: {Accept: accept}}
+    body = waitForIt response.text()
+    {status: response.status, body, headers: response.headers}
+  assert.equal (waitForIt get '/').status, 404
+  mkdirSync root
+  mkdirSync join(root, 'api')
+  writeFileSync join(base, 'secret.txt'), 'private'
+  symlinkSync join(base, 'secret.txt'), join(root, 'escape.txt')
+  writeFileSync join(root, 'api/file.js'), 'private'
+  writeFileSync join(root, '.hidden'), 'private'
+  writeFileSync join(root, 'app.js'), 'asset'
+  writeFileSync join(root, 'data'), 'shadow'
+  writeFileSync join(root, 'index.html'), '<main>Cafe</main>'
+  forEvery path in ['/', '/orders/new?x=a.js', '/apiary', '/orders/']
+    page = waitForIt get path
+    assert.equal page.body, '<main>Cafe</main>', path
+    assert.match page.headers.get('vary'), /Accept/
+  assert.equal (waitForIt get '/app.js?v=2', '*/*').body, 'asset'
+  assert.equal (waitForIt get '/orders/new', 'text/html', 'HEAD').body, ''
+  assert.equal (waitForIt get '/orders/new', 'text/html', 'POST').status, 404
+  assert.equal (waitForIt get '/orders/new', 'application/json').status, 404
+  assert.equal (waitForIt get '/data').body, '{"answer":42}'
+  assert.equal (waitForIt get '/_wardell/live').status, 200
+  forEvery url in ['/api', '/API/unknown', '/api/file.js', '/%61pi/file.js', '/internal/one', '/_wardell/x', '/missing.js', '/escape.txt', '/%2ehidden']
+    miss = waitForIt get url
+    assert.equal miss.status, 404, url
+    assert.deepEqual JSON.parse(miss.body), msg: 'Not found'
+  assert.equal (waitForIt get '/bad%zz').status, 400

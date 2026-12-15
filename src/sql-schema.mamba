@@ -1,0 +1,113 @@
+# Translate immutable model declarations into SQL. Only blueprint names can
+# become identifiers. Query values travel separately as bound parameters.
+grab {createHash} from 'node:crypto'
+grab {predicate} from './records'
+
+# Restrict both engines to portable names. Avoid PostgreSQL truncation and
+# SQLite case folding that would silently merge two different declarations.
+identifier = (name) ->
+  unless typeof name is 'string' and /^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/.test name
+    panic make TypeError 'SQL identifiers require 1 to 63 ASCII letters, digits or underscores'
+  '"' + name + '"'
+
+# Fingerprint the canonical definition for stable database metadata.
+digest = (text) -> createHash('sha256').update(text).digest 'hex'
+
+# Only constant partial-index predicates need literals. DDL cannot bind them.
+# PostgreSQL runs this transaction with standard_conforming_strings enabled.
+literal = (value) ->
+  return String(value) unless typeof value is 'string'
+  # predicate has already validated portable text, including reference IDs.
+  "'" + value.replaceAll("'", "''") + "'"
+
+# Optional columns are NULL when absent. Wardell treats two absent values as
+# equal for uniqueness. SQLite uses a separate absence flag so that a real
+# zero or empty string still has a distinct key. PostgreSQL uses version 15+.
+indexFor = (schema, table, kinds, entry, postgres) ->
+  keys = Object.keys entry.keys
+  filter = predicate schema, entry.where
+  order = []
+  forEvery name in keys
+    column = identifier name
+    direction = if entry.keys[name] is 1 then 'ASC' otherwise 'DESC'
+    if entry.unique and not postgres
+      empty = if kinds[name] in ['integer', 'boolean'] then '0' otherwise "''"
+      order.push "(#{column} IS NULL)", "COALESCE(#{column}, #{empty}) #{direction}"
+    otherwise
+      order.push "#{column} #{direction}"
+  conditions = ("#{identifier key} = #{literal filter[key]}" forEvery key in Object.keys filter)
+  suffix = if conditions.length then ' WHERE ' + conditions.join(' AND ') otherwise ''
+  unique = if entry.unique then 'UNIQUE ' otherwise ''
+  nulls = if entry.unique and postgres then ' NULLS NOT DISTINCT' otherwise ''
+  name = 'wd_idx_' + digest(JSON.stringify([schema.name, entry])).slice(0, 28)
+  sql = "CREATE #{unique}INDEX #{identifier name} ON #{table} (#{order.join ', '})#{nulls}#{suffix}"
+  {name, keys, sql}
+
+# A new default cannot be synthesized on read without also backfilling
+# stored rows. Filters and projections would disagree with hydrated models.
+newDefaults = (schema) -> make Set (field.name forEvery field in schema.columns when Object.hasOwn(field, 'default'))
+
+# Scalar values are independent columns. A line-item list stays in its
+# parent row so one revision covers prices, quantities and checkout state.
+layout = (schema, postgres) ->
+  name = "wardell_#{schema.name}"
+  table = identifier name
+  table = 'public.' + table if postgres
+  kinds = {_id: 'text', __v: 'integer'}
+  if schema.timestamps
+    kinds.createdAt = 'text'
+    kinds.updatedAt = 'text'
+  forEvery field in schema.columns when field.kind isnt 'hasMany'
+    kinds[field.name] = field.kind
+  names = Object.keys kinds
+  folded = make Set names.map (key) -> key.toLowerCase()
+  panic make TypeError 'SQL column names must differ beyond case' unless folded.size is names.length
+  definitions = []
+  forEvery key in names
+    kind = kinds[key]
+    type = if postgres then 'TEXT COLLATE "C"' otherwise 'TEXT'
+    if kind is 'integer'
+      type = if postgres then 'BIGINT' otherwise 'INTEGER'
+    if kind is 'boolean'
+      type = if postgres then 'BOOLEAN' otherwise 'INTEGER'
+    if kind in ['snapshot', 'embedsMany']
+      type = if postgres then 'JSONB' otherwise 'TEXT'
+    if key is '_id'
+      type += ' PRIMARY KEY'
+    otherwise if key is '__v' or key in ['createdAt', 'updatedAt']
+      type += ' NOT NULL'
+    definitions.push "#{identifier key} #{type}"
+  ddl = "CREATE TABLE #{table} (#{definitions.join ', '})"
+  ddl += ' STRICT' unless postgres
+  indexes = (indexFor schema, table, kinds, entry, postgres forEvery entry in schema.indexes)
+  signature = digest JSON.stringify [ddl, kinds, indexes]
+  defaults = newDefaults schema
+  {name, table, names, kinds, defaults, ddl, definitions, indexes, signature, postgres}
+
+# Reject schema drift instead of silently reusing a missing or weakened
+# unique index. Database initialization owns all of these DDL changes.
+verify = (plan, saved, physical) ->
+  unless saved and saved.signature is plan.signature and saved.physical is physical
+    panic make Error "Incompatible SQL schema for #{plan.name}. Review the schema before migrating."
+
+# Compare two versions of the same named blueprint. Permit only trailing
+# nullable scalar columns and additional indexes. No caller-supplied SQL.
+upgrade = (old, next) ->
+  # Reject non-additive changes before issuing any DDL, e.g. a removed column.
+  reject = -> panic make Error 'Expected additive SQL changes to the same model'
+  reject() unless old.name is next.name
+  forEvery key, i in old.names
+    reject() unless key is next.names[i] and old.kinds[key] is next.kinds[key] and old.definitions[i] is next.definitions[i]
+  prior = make Set old.indexes.map (entry) -> entry.sql
+  after = make Set next.indexes.map (entry) -> entry.sql
+  reject() forEvery index in old.indexes when not after.has index.sql
+  statements = []
+  forEvery key, i in next.names when i >= old.names.length
+    reject() if key in ['createdAt', 'updatedAt']
+    reject() unless next.kinds[key] in ['text', 'integer', 'boolean', 'email'] and not next.defaults.has key
+    statements.push "ALTER TABLE #{next.table} ADD COLUMN #{next.definitions[i]}"
+  statements.push entry.sql forEvery entry in next.indexes when not prior.has entry.sql
+  reject() unless statements.length
+  Object.assign next, {old, statements}
+
+share {layout, identifier, digest, verify, upgrade}

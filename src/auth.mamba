@@ -1,0 +1,4 @@
+# Public entry point for applications choosing bearer authentication.
+# Bearer settings are reusable. Each app binds its own account store.
+grab {bearer} from './identity'
+share {bearer}

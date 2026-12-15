@@ -1,0 +1,4 @@
+# Keep the example import available while using the exact factory under test.
+grab createCafe from '../../spec/goat-cafe/app.mamba'
+
+share createCafe

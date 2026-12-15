@@ -1,0 +1,128 @@
+# Model invariants across the synchronous and asynchronous collections.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {Model, Embedded, application} from '@codecomeup/wardell'
+grab {memory, sqlite} from '@codecomeup/wardell/data'
+grab {collection} from '../dist/persistent'
+
+# Store a typed quantity in a nested record.
+blueprint Unit inheritsFrom Embedded
+  @integer 'qty'
+# Combine timestamps, a frozen quote and a virtual relation on one parent.
+blueprint Box inheritsFrom Model
+  @embedsMany 'units', Unit
+  @timestamps()
+  @snapshot 'price', fields: ['amount']
+  @hasMany 'categories'
+# Reuse Unit under another owner to check independent parent metadata.
+blueprint Carton inheritsFrom Model
+  @embedsMany 'units', Unit
+# Provide a target without the expected inverse key for relation validation.
+blueprint Category inheritsFrom Model
+  @text 'title'
+
+# Reject malformed schema and embedded values before hitting an adapter.
+test 'model declarations, catalog identity and nested edits', ->
+  # Try invalid options against a schema that already has timestamps.
+  blueprint Draft inheritsFrom Model
+    @timestamps()
+  assert.throws (-> Draft.timestamps()), /Duplicate/
+  assert.throws (-> Draft.text 'title', []), /options/
+  assert.throws (-> Draft.text 'title', min: -1), /Invalid min/
+  assert.throws (-> Draft.index {}), /index keys/
+  assert.throws (-> Draft.unique ['x'], where: []), /partial/
+  assert.throws (-> Draft.unique ['x'], where: {x: 1.1}), /condition/
+  Draft.integer 'x'
+  Draft.unique ['x'], where: {x: 2}
+  assert.equal Draft.schema().indexes[0].where.x, 2
+  assert.throws (-> application models: {}), /models array/
+  assert.throws (-> make Box createdAt: []), /timestamp/
+  assert.throws (-> make Box price: []), /snapshot/
+  assert.throws (-> make Box categories: []), /Virtual/
+  box = make Box()
+  box.categories = []
+  assert.throws (-> box.validate()), /Virtual/
+  thanos box.categories
+  box.units = {}
+  assert.throws (-> box.validate()), /array/
+  box.units = [{}]
+  assert.throws (-> box.validate()), /embedded/
+  app = application database: memory(), models: [Box, Carton, Category]
+  boxes = app.collection Box
+  assert.throws (-> boxes.withRelation 'categories'), /Category.box/
+  assert.throws (-> boxes.where price: 'a'), /query field/
+  # Build two different constructors with the same public model name.
+  invalid = ->
+    # Shadow the outer Unit so the catalog must detect ambiguous names.
+    blueprint Unit inheritsFrom Embedded
+    # Bring the second Unit into the catalog through a separate root.
+    blueprint Parcel inheritsFrom Model
+      @embedsMany 'units', Unit
+    application models: [Box, Parcel]
+  assert.throws invalid, /Duplicate model/
+
+# Use a defaulted rank to detect invalid deletions and competing edits.
+blueprint Note inheritsFrom Model
+  @integer 'rank', default: 1
+  @belongsTo 'category'
+
+# An edit can trigger a second edit via application code. The outer
+# operation must discard the stale copy and honor the retry budget.
+test 'memory queries, missing association keys and reentrant edits', ->
+  app = application models: [Note, Category], database: memory()
+  notes = app.collection Note
+  assert.throws (-> notes.find 9), /string ID/
+  assert.throws (-> notes.delete 9), /string ID/
+  assert.throws (-> notes.where []), /plain/
+  assert.throws (-> notes.where __v: '1'), /revision/
+  assert.throws (-> notes.where category: 1), /string/
+  assert.throws (-> notes.create rank: missing), /Missing value/
+  assert.throws (-> notes.where().latest()), /sort/
+  assert.throws (-> notes.where().ascending()), /sort/
+  a = notes.create {}
+  b = notes.create {}
+  assert.equal notes.where().latest('rank').length, 2
+  assert.equal notes.withRelation('category').find(a._id).category, nothing
+  assert.throws (-> notes.revise a, (-> no), {again: yes}), /revision option/
+  assert.throws (-> notes.revise a, (-> no)), /edited record/
+  # Remove the defaulted rank after construction to exercise write-time checks.
+  erase = (draft) ->
+    thanos draft.rank
+    draft
+  assert.throws (-> notes.revise a, erase), /defaulted/
+  # Publish rank eight during the first attempt. A retry must increment eight, not one.
+  edit = (draft) ->
+    notes.update a._id, {rank: 8} if draft.rank is 1
+    draft.rank += 1
+    draft
+  assert.equal notes.revise(a, edit, {retries: 1}).rank, 9
+  # A getter evaluated by validation may itself publish a revision.
+  race = (draft) ->
+    # Change the stored revision while validation reads a property.
+    getter = ->
+      notes.update b._id, rank: 7
+      3
+    Object.defineProperty draft, 'rank', {get: getter, set: (-> yes)}
+    draft
+  assert.throws (-> notes.revise b, race), status: 409
+  assert.equal notes.find(b._id).rank, 7
+
+# A duplicate on an unrelated index cannot satisfy findOrCreate.
+test 'persistent misses and unresolvable duplicate writes', ->
+  # Simulate an insert collision whose selector still finds no matching document.
+  insert = -> panic Object.assign(make Error('duplicate'), {code: 11000})
+  notes = collection Note, make Map(), missing, {one: (-> nothing), insert}
+  assert.equal (waitForIt notes.update 'none', rank: 2), nothing
+  waitForIt assert.rejects notes.findOrCreate({rank: 4}), code: 11000
+  # Distinguish an offline adapter from a recoverable duplicate insert.
+  fail = -> panic make Error 'Offline'
+  unavailable = collection Note, make Map(), missing, {one: (-> nothing), insert: fail}
+  waitForIt assert.rejects unavailable.upsert({rank: 2}, {}), /Offline/
+  db = sqlite(':memory:').bindModels [Note]
+  waitForIt db.connect()
+  attempt
+    table = db.tables.get Note
+    note = waitForIt table.create {}
+    waitForIt assert.rejects table.revise(note, (-> nothing)), /edited record/
+  regardless
+    waitForIt db.close()

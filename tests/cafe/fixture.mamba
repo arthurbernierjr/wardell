@@ -1,0 +1,73 @@
+# The checkout is read-only. Build and run inside a temporary copy, never with
+# its .env, existing server, screenshots, credentials or database.
+grab fs from 'node:fs'
+grab {createRequire} from 'node:module'
+grab path from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {randomBytes} from 'node:crypto'
+grab {execFileSync} from 'node:child_process'
+
+# source resolves an explicit fixture checkout and requires installed dependencies.
+source = ->
+  value = process.env.GOAT_CAFE_DIR
+  panic make Error 'Set GOAT_CAFE_DIR to the Goat Cafe checkout.' unless value
+  root = path.resolve value
+  manifest = JSON.parse fs.readFileSync(path.join(root, 'package.json'), 'utf8')
+  panic make Error 'Expected mamba-goat-cafe' unless manifest.name is 'mamba-goat-cafe'
+  fs.accessSync path.join root, 'node_modules/.bin/mamba'
+  root
+
+# withCafe creates a fresh test workspace and always removes only its own temporary tree.
+withCafe = (work) ->
+  root = source()
+  base = fs.mkdtempSync path.join(tmpdir(), 'wardell-cafe-')
+  cwd = path.join base, 'app'
+  fs.mkdirSync cwd
+  env = Object.assign {}, process.env,
+    NODE_ENV: 'test'
+    SECRET: randomBytes(32).toString 'hex'
+    WARDELL_PACKAGE: path.resolve __dirname, '../..'
+  thanos env.WARDELL_KOFU
+  thanos env.PORT
+  thanos env[key] forEvery key in ['MONGO_URI', 'POSTGRES_URI', 'SQLITE_FILE']
+  thanos env.WARDELL_TEST_ORIGIN
+  thanos env.DOTENV_CONFIG_PATH
+  # Only test inputs cross into this tree. Never use the original build directory.
+  copy = (file) ->
+    fs.cpSync path.join(root, file), path.join(cwd, file), recursive: yes
+  # Run the consumer command in isolation with a deadline so failed installs cannot hang.
+  run = (exe, args) ->
+    execFileSync exe, args, {cwd, env, stdio: 'inherit', timeout: 180000}
+  attempt
+    files = [
+      'app-server.mamba', 'server.mamba', 'seed.mamba', 'package.json'
+      'config', 'controllers', 'lib', 'models', 'routes', 'src', 'tools'
+      'webpack.config.js', 'public/fonts', 'public/img', 'tdd/helpers'
+    ]
+    copy file forEvery file in files
+    copy "tdd/#{name}" forEvery name in fs.readdirSync(path.join(root, 'tdd')) when name.endsWith '.spec.mamba'
+    fs.symlinkSync path.join(root, 'node_modules'), path.join(cwd, 'node_modules'), 'dir'
+    # Install the complete Wardell application beside the reference backend.
+    fs.cpSync path.resolve(__dirname, '../../spec/goat-cafe'), path.join(cwd, 'domain'), recursive: yes
+    scope = path.join base, 'node_modules/@codecomeup'
+    fs.mkdirSync scope, recursive: yes
+    if env.WARDELL_ARCHIVE
+      # Install outside both checkouts. Verify the model importer and CLI
+      # resolve the same real package, even if the reference has its own deps.
+      archive = path.resolve env.WARDELL_ARCHIVE
+      args = ['install', '--offline', '--no-save', '--no-audit', '--no-fund', '--ignore-scripts', archive]
+      args.push path.resolve(env.MAMBA_ARCHIVE) if env.MAMBA_ARCHIVE
+      fs.writeFileSync path.join(base, 'package.json'), '{"private":true}'
+      execFileSync 'npm', args, {cwd: base, env, stdio: 'inherit', timeout: 90000}
+      env.WARDELL_PACKAGE = path.join scope, 'wardell'
+      local = createRequire path.join(cwd, 'domain/app.mamba')
+      unless local.resolve('@codecomeup/wardell') is path.join(env.WARDELL_PACKAGE, 'dist/index.js')
+        panic make Error 'The cafe did not resolve the installed Wardell archive'
+      present 'Verified packed Wardell in Goat Cafe'
+    otherwise
+      fs.symlinkSync env.WARDELL_PACKAGE, path.join(scope, 'wardell'), 'dir'
+    waitForIt work {root, base, cwd, run, env}
+  regardless
+    fs.rmSync base, recursive: yes, force: yes
+
+share {withCafe}

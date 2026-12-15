@@ -1,0 +1,114 @@
+# Render the handbook's worked examples as accessible diagrams. The mobile
+# layout uses a separate coordinate system so labels remain readable at 320px.
+# Each row names a symbol, an operation and its observed value.
+scenes =
+  index: ['fork', 'Two attempts to save the same title', ['note', 'Learn Wardell', 'Same title twice'], ['check', 'First save', '201 · Created'], ['stop', 'Repeat save', '409 · Conflict']]
+  tour: ['line', 'Read an identifier and a query parameter', ['browser', 'GET', '/api/menu/42'], ['route', 'Query string', '?size=small'], ['json', 'Response', '42 · small']]
+  cli: ['line', 'From the terminal to a running server', ['terminal', 'Create', 'wardell new'], ['box', 'Install', 'npm install'], ['browser', 'Run locally', 'npm run dev']]
+  notes: ['line', 'A title passes through the application', ['note', 'Draft', 'New note'], ['filter', 'Trim spaces', 'Check title'], ['store', 'Save once', 'Unique title']]
+  routing: ['line', 'Extract the final path segment', ['route', 'Group', '/shops/main'], ['route', 'Member', '/items/42'], ['json', 'ctx.params.id', '“42”']]
+  input: ['fork', 'An integer quantity and a fraction take different paths', ['filter', 'newQty', 'Integer only'], ['check', '2 burgers', 'Accept input'], ['stop', '1.5 burgers', 'Reject · 400']]
+  auth: ['line', 'A valid signature alone cannot authorize an order', ['key', 'Signature', 'Valid'], ['store', 'Account', 'Deleted'], ['stop', 'Order blocked', '401']]
+  testing: ['line', 'The test crosses an actual HTTP boundary', ['terminal', 'Client', 'POST /tickets'], ['route', 'Local server', 'Match a route'], ['check', 'Assert', 'Status + body']]
+  models: ['fork', 'The stored price stays independent of a menu edit', ['note', 'Order placed', '$5.95'], ['store', 'Live menu', '$8.00'], ['receipt', 'Saved quote', '$5.95']]
+  memory: ['fork', 'The same blueprint can serve two independent databases', ['box', 'Order', 'One blueprint'], ['store', 'App A', '1 cart'], ['store', 'App B', '0 carts']]
+  relations: ['gather', 'Collect twenty-two references into seven category keys, then read once', ['menu', '22 dishes', 'Category IDs'], ['filter', '7 unique IDs', 'No repeats'], ['store', '1 batch', 'Categories']]
+  mongo: ['bridge', 'The order stays in MongoDB between server processes', ['terminal', 'First process', 'Save order'], ['store', 'MongoDB', 'Stored order'], ['terminal', 'New process', 'Read order']]
+  sql: ['fork', 'Two tabs race to pay the same open cart', ['store', 'Open cart', 'Revision 3'], ['check', 'First write', 'Revision 4'], ['stop', 'Stale write', 'Still expects 3']]
+  boot: ['line', 'An explicit seed leaves later work alone on restart', ['box', 'Seed once', 'Initial menu'], ['note', 'Update', '$8.00'], ['store', 'Restart', 'Still $8.00']]
+  kofu: ['line', 'Hydration brings the existing page to life', ['terminal', 'Server', 'Write HTML'], ['browser', 'First paint', 'Visible form'], ['cursor', 'Hydration', 'Handle input']]
+  'field-notes': ['line', 'A successful submission refreshes the visible list', ['cursor', 'Submit', 'New title'], ['store', 'Wardell', 'Save note'], ['menu', 'Refresh', 'List updated']]
+  cafe: ['line', 'Three cupcakes at ninety-five cents each', ['cake', 'Unit price', '95¢'], ['cakes', '3 cupcakes', '3 × 95¢'], ['receipt', 'Total', '$2.85']]
+  cookout: ['fork', 'One stored edge supplies two views of a follow', ['people', 'Ann → Bob', '1 follow'], ['person', 'Ann follows', 'Bob'], ['person', 'Bob’s follower', 'Ann']]
+  acceptance: ['line', 'Check an order through the browser and stored records', ['browser', 'Customer', 'Add a dish'], ['receipt', 'Checkout', 'Paid order'], ['check', 'Verify', 'Same price']]
+  todo: ['line', 'The completed task is read back after the host restarts', ['note', 'Add Read', 'Revision 1'], ['check', 'Mark done', 'Revision 2'], ['store', 'After restart', 'Still done']]
+  applications: ['line', 'A task write crosses three boundaries', ['route', 'Wardell', 'Accept HTTP'], ['person', 'Kofu action', 'Find viewer'], ['store', 'Repository', 'Write task']]
+  diagnostics: ['line', 'The second title already exists', ['note', 'Learn Wardell', 'Send again'], ['store', 'Unique title', 'Already saved'], ['stop', '409 Conflict', 'No new note']]
+  releases: ['line', 'Three checkpoints before switching versions', ['terminal', 'Check CLI', '2.0.2'], ['check', 'Test', 'Reject repeats'], ['store', 'Restart', 'Check data']]
+  release: ['bridge', 'Verify one archive before and after consumer tests', ['box', 'Pack', 'Hash archive'], ['terminal', 'Install', 'Clean folder'], ['check', 'Compare', 'Same SHA-512']]
+  reference: ['line', 'Declare a handler before opening the listener', ['box', 'application()', 'Create host'], ['route', 'app.get', 'Bind handler'], ['terminal', 'app.start()', 'Listen']]
+
+# Use a few consistent shapes throughout the field guide. Cylinders are
+# stored data. Split paths separate outcomes, never consecutive operations.
+symbols =
+  note: 'M-14 -20H7L15 -12V20H-14Z M6 -20V-11H15 M-7 -4H7 M-7 3H7 M-7 10H2'
+  check: 'M0 -20A20 20 0 1 0 0 20A20 20 0 1 0 0 -20 M-10 0L-3 7L11 -8'
+  stop: 'M-8 -20H8L20 -8V8L8 20H-8L-20 8V-8Z M-7 -7L7 7M7 -7L-7 7'
+  browser: 'M-23 -17H23V17H-23Z M-23 -7H23M-17 -12H-16M-11 -12H-10M-15 0H11M-15 8H3'
+  route: 'M-19 14V0Q-19 -5 -14 -5H11 M6 -10L12 -5L6 0 M-19 14V9Q-19 4 -14 4H-5Q0 4 0 9V14H18 M13 9L19 14L13 19'
+  json: 'M-8 -19Q-15 -19 -15 -12V-6Q-15 0 -22 0Q-15 0 -15 7V12Q-15 19 -8 19M8 -19Q15 -19 15 -12V-6Q15 0 22 0Q15 0 15 7V12Q15 19 8 19M0 -6V-5M0 5V6'
+  terminal: 'M-23 -17H23V17H-23Z M-14 -7L-6 0L-14 7M0 7H13'
+  box: 'M0 -22L21 -11V11L0 22L-21 11V-11Z M-21 -11L0 0L21 -11M0 0V22M-11 -16L10 -5V3'
+  store: 'M-20 -13C-20 -23 20 -23 20 -13S-20 -3 -20 -13V13C-20 23 20 23 20 13V-13M-20 0C-20 10 20 10 20 0'
+  filter: 'M-22 -16H22L5 3V15L-5 20V3Z M-13 -7H13'
+  key: 'M-1 -2A11 11 0 1 0 -8 5L6 19H14V11H8V6Z M-12 -10H-10'
+  receipt: 'M-15 -21H15V21L10 17L5 21L0 17L-5 21L-10 17L-15 21Z M-8 -12H8M-8 -5H8M-8 2H-4M3 2H8M-8 10H8'
+  menu: 'M-18 -13H-16M-18 0H-16M-18 13H-16M-8 -13H18M-8 0H18M-8 13H18'
+  cursor: 'M-13 -21L19 2L6 4L14 17L5 21L-2 7L-13 16Z'
+  cake: 'M-17 0L-11 19H11L17 0ZM-14 0C-23 -9 -13 -14 -7 -14Q0 -28 7 -14C13 -14 23 -9 14 0M-6 6L-4 13M6 6L4 13'
+  person: 'M-16 18Q-16 3 0 3Q16 3 16 18ZM-8 -10A8 8 0 1 0 8 -10A8 8 0 1 0 -8 -10'
+
+# Repeat a symbol to show the actual quantity on the receipt or the two people.
+symbol = (name) ->
+  if name is 'cakes' or name is 'people'
+    item = if name is 'cakes' then 'cake' otherwise 'person'
+    centers = if name is 'cakes' then [-22, 0, 22] otherwise [-12, 12]
+    return ("<path transform='translate(#{x} 0) scale(.59)' d='#{symbols[item]}'/>" forEvery x in centers).join ''
+  "<path d='#{symbols[name]}'/>"
+
+# A compact row keeps the icon beside its text. Wide screens give each
+# stage more space, with larger labels below a central illustration.
+node = (data, x, y, color, compact) ->
+  [name, title, value] = data
+  left = if compact then -103 otherwise -85
+  top = if compact then -36 otherwise -67
+  labelX = if compact then -31 otherwise 0
+  labelY = if compact then -5 otherwise 22
+  align = if compact then 'start' otherwise 'middle'
+  icon = if compact then 'translate(-68 0) scale(.83)' otherwise 'translate(0 -25)'
+  """
+  <g transform="translate(#{x} #{y})" color="#{color}">
+    <rect x="#{left}" y="#{top}" width="#{-2 * left}" height="#{-2 * top}" rx="14" fill="#141417" stroke="currentColor" stroke-opacity=".45"/>
+    <g transform="#{icon}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">#{symbol name}</g>
+    <text x="#{labelX}" y="#{labelY}" text-anchor="#{align}" font-size="16" fill="#fbf6ea" font-weight="650">#{title}</text>
+    <text x="#{labelX}" y="#{labelY + 23}" text-anchor="#{align}" font-size="15" fill="currentColor">#{value}</text>
+  </g>
+  """
+
+# Return the connectors before the nodes so the plates conceal every
+# joining seam. A fork shows alternatives, a fan shows grouped references.
+picture = (scene, compact) ->
+  [kind, label, a, b, c] = scene
+  fork = kind is 'fork'
+  if compact
+    size = '0 0 250 286'
+    points = if fork then [[110,40], [142,143], [142,246]] otherwise [[125,40], [125,143], [125,246]]
+    lines = if fork then 'M14 40V232Q14 246 28 246H39M14 143H39' otherwise 'M125 76V107M125 179V210'
+    tips = if fork then 'M27 138L33 143L27 148M27 241L33 246L27 251' otherwise 'M120 93L125 99L130 93M120 196L125 202L130 196'
+  otherwise
+    size = if fork then '0 0 700 294' otherwise '0 0 700 166'
+    points = if fork then [[120,147], [512,73], [512,221]] otherwise [[98,83], [350,83], [602,83]]
+    lines = if fork then 'M205 147C320 147 300 73 427 73M205 147C320 147 300 221 427 221' otherwise 'M183 83H265M435 83H517'
+    tips = if fork then 'M404 66L411 73L404 80M404 214L411 221L404 228' otherwise 'M238 76L245 83L238 90M490 76L497 83L490 90'
+    if kind is 'gather'
+      lines += 'M183 46C229 46 218 83 265 83M183 120C229 120 218 83 265 83'
+    if kind is 'bridge'
+      lines += 'M224 62V104M229 62V104M476 62V104M481 62V104'
+  colors = ['#ffda76', '#fbf6ea', '#8adaf1']
+  cards = (node(data, points[i][0], points[i][1], colors[i], compact) forEvery data, i in [a,b,c])
+  layout = if compact then 'narrow' otherwise 'wide'
+  """
+  <svg class="#{layout}" viewBox="#{size}" role="img" aria-label="#{label}">
+    <path d="#{lines}" stroke="#a38a52" stroke-width="1.6" fill="none"/>
+    <path d="#{tips}" stroke="#ffda76" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    #{cards.join ''}
+  </svg>
+  """
+
+# A guide without a matching teaching example is a build error.
+illustration = (id) ->
+  scene = scenes[id]
+  panic make Error "Missing figure for #{id}" unless scene
+  "<div class='drawing'>#{picture scene, no}#{picture scene, yes}</div>"
+
+share {illustration}

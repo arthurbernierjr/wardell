@@ -1,0 +1,99 @@
+{
+  "name": "@codecomeup/wardell",
+  "version": "2.0.2",
+  "description": "Build JSON APIs and server-rendered Kofu apps in MambaScript with model blueprints and functional controllers.",
+  "publishConfig": {
+    "tag": "latest",
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "main": "./dist/index.js",
+  "bin": {
+    "wardell": "dist/wardell.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./testing": "./dist/testing.js",
+    "./auth": "./dist/auth.js",
+    "./data": "./dist/data.js"
+  },
+  "files": [
+    "dist/*.js",
+    "src/*.mamba",
+    "starter/**/*.mamba",
+    "starter/kofu/app/style.css",
+    "starter/README.md",
+    "starter/kofu/README.md",
+    "docs/reference.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "mamba --strict --cjs -c src/*.mamba -o dist && mamba --strict tools/prepare-cli.mamba",
+    "start": "mamba --strict examples/welcome.mamba",
+    "test:spec": "mamba --strict tests/spec.mamba",
+    "test:http": "mamba --strict tests/http.mamba",
+    "test": "npm run build && npm run test:spec && npm run test:docs && npm run test:http && npm run test:routes && npm run test:models && npm run test:memory && npm run test:relations && npm run test:input && npm run test:auth && npm run test:boot && npm run test:testing && npm run test:cafe-spec && npm run test:cli && npm run test:edges",
+    "test:edges": "mamba --strict tests/boundaries.mamba && mamba --strict tests/model-edges.mamba && mamba --strict tests/driver-edges.mamba && mamba --strict tests/process-edges.mamba",
+    "coverage": "c8 --all --src dist --include 'dist/**/*.js' --reporter=text --reporter=json --reporter=json-summary --reporter=html --check-coverage --per-file --100 mamba --strict tools/coverage.mamba",
+    "test:cli": "mamba --strict tests/cli.mamba",
+    "test:kofu": "mamba --strict tests/kofu.mamba",
+    "test:cafe": "mamba --strict tests/cafe/run.mamba",
+    "bench:cafe": "mamba --strict tests/cafe/bench.mamba",
+    "prepack": "npm run build && mamba --strict tools/package.mamba",
+    "test:docs": "mamba --strict tests/docs.mamba",
+    "test:installed": "mamba --strict tests/installed.mamba",
+    "verify:release": "mamba --strict tools/release.mamba",
+    "prestart": "npm run build",
+    "pretest:cafe": "npm run build",
+    "prebench:cafe": "npm run build",
+    "test:all": "npm test && npm run test:sql && npm run test:production && npm run test:cafe",
+    "pretest:production": "npm run build",
+    "test:production": "mamba --strict tests/production.mamba",
+    "pretest:sql": "npm run build",
+    "test:sql": "mamba --strict tests/sql.mamba",
+    "pretest:mongo": "npm run build",
+    "test:mongo": "mamba --strict tests/mongo.mamba",
+    "test:testing": "mamba --strict tests/testing.mamba",
+    "test:cafe-spec": "node dist/wardell.js test spec/goat-cafe/tests",
+    "test:boot": "mamba --strict tests/boot.mamba",
+    "test:auth": "mamba --strict tests/auth.mamba",
+    "test:input": "mamba --strict tests/input.mamba",
+    "test:relations": "mamba --strict tests/relations.mamba",
+    "test:memory": "mamba --strict tests/memory.mamba",
+    "test:models": "mamba --strict tests/models.mamba",
+    "check:comments": "mamba --strict tools/annotations.mamba src tests tools starter site examples spec",
+    "test:cookout": "mamba --strict tests/cookout/run.mamba",
+    "test:compat": "mamba --strict tests/compat.mamba",
+    "test:routes": "mamba --strict tests/routes.mamba",
+    "test:todo": "mamba --strict tests/todo.mamba"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mambascript": "^2.0.1"
+  },
+  "optionalDependencies": {
+    "mongodb": "^7.10.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "c8": "12.0.0",
+    "pg": "^8.23.1"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arthurbernierjr/wardell.git"
+  },
+  "homepage": "https://github.com/arthurbernierjr/wardell#readme",
+  "bugs": {
+    "url": "https://github.com/arthurbernierjr/wardell/issues"
+  }
+}

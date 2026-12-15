@@ -1,0 +1,34 @@
+# Build one controller context per matched request, after its middleware has run.
+# Parsed URL parameters come from Express. Keep the body and query independent.
+grab {current} from './bindings'
+grab {problem} from './responses'
+grab {readBody, readInput} from './input'
+
+# context gives functional handlers the values used most often plus the original
+# request and response for streams or integration with existing Express code.
+context = (req, res) ->
+  ctx =
+    request: req
+    response: res
+    params: req.params
+    headers: req.headers
+    user: req.user
+    state: res.locals
+    auth: {expiresAt: req.exp}
+    # Use ctx.body signup to validate the entire request with one reader.
+    body: (reader) -> readBody req, reader
+    # Read one named segment, e.g. ctx.param 'id', input.objectId().
+    param: (name, reader) ->
+      panic problem 400, 'Missing route parameter' unless Object.hasOwn req.params, name
+      readInput req.params[name], reader, "params.#{name}"
+  state = current()
+  if state?.identity
+    # Call ctx.auth.issue claims after proving identity and before ending this request. A retained context cannot sign later.
+    ctx.auth.issue = (claims) ->
+      if current() isnt state or res.writableEnded or res.destroyed
+        panic problem 401, 'Authentication request ended'
+      state.identity.issue state, claims
+  ctx.query = req.query
+  ctx
+
+share context

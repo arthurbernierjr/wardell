@@ -1,0 +1,41 @@
+# These are Goat Cafe’s seven categories and 22 items. The tuples keep the seed short. Each row records a dish, an emoji and a price in cents.
+menu = [
+  ['Sandwiches', 10, [
+    ['Hamburger', '🍔', 595]
+    ['Turkey Sandwich', '🥪', 695]
+    ['Hot Dog', '🌭', 395]
+  ]]
+  ['Seafood', 20, [
+    ['Crab Plate', '🦀', 1495]
+    ['Fried Shrimp', '🍤', 1395]
+    ['Whole Lobster', '🦞', 2595]
+  ]]
+  ['Mexican', 30, [
+    ['Taco', '🌮', 195]
+    ['Burrito', '🌯', 495]
+  ]]
+  ['Italian', 40, [
+    ['Pizza Slice', '🍕', 395]
+    ['Spaghetti', '🍝', 795]
+    ['Garlic Bread', '🍞', 195]
+  ]]
+  ['Sides', 50, [
+    ['French Fries', '🍟', 295]
+    ['Green Salad', '🥗', 395]
+  ]]
+  ['Desserts', 60, [
+    ['Ice Cream', '🍨', 195]
+    ['Cup Cake', '🧁', 95]
+    ['Custard', '🍮', 295]
+    ['Strawberry Shortcake', '🍰', 395]
+  ]]
+  ['Drinks', 70, [
+    ['Milk', '🥛', 95]
+    ['Coffee', '☕', 95]
+    ['Mai Tai', '🍹', 895]
+    ['Beer', '🍺', 395]
+    ['Wine', '🍷', 795]
+  ]]
+]
+
+share menu

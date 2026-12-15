@@ -1,0 +1,119 @@
+# Install a packed full-stack project outside the checkout. Verify adoption
+# of existing DOM, same-origin writes and the behavior of a broken rebuild.
+grab fs from 'node:fs'
+grab {tmpdir} from 'node:os'
+grab {resolve, join} from 'node:path'
+grab {once} from 'node:events'
+grab {createInterface} from 'node:readline'
+grab {spawn, execFileSync} from 'node:child_process'
+grab assert from 'node:assert/strict'
+{chromium} = require join(process.env.GOAT_CAFE_DIR, 'node_modules/playwright')
+
+# Wait on the actual worker's output instead of assuming a particular port.
+listening = (lines) ->
+  timer = nothing
+  deadline = make Promise (resolve, reject) ->
+    timer = setTimeout (-> reject make Error 'No Wardell worker within 20 seconds'), 20000
+  attempt
+    match = nothing
+    while not match
+      line = waitForIt Promise.race [lines.next(), deadline]
+      panic make Error 'Worker exited' if line.done
+      match = /Wardell listening at (http:\/\/127\.0\.0\.1:\d+)/.exec line.value
+    match[1]
+  regardless
+    clearTimeout timer
+
+# Hold the script until we have a reference to the first server-rendered li.
+# A remount produces the same text but disconnects that exact element.
+adoption = (origin) ->
+  browser = waitForIt chromium.launch()
+  attempt
+    page = waitForIt browser.newPage()
+    page.setDefaultTimeout 8000
+    errors = []
+    page.on 'pageerror', (error) -> errors.push error.message
+    release = nothing
+    blocked = make Promise (resolve) -> release = resolve
+    waitForIt page.route '**/client.js', (route) ->
+      waitForIt blocked
+      route.continue()
+    waitForIt page.goto origin, waitUntil: 'commit'
+    item = waitForIt page.waitForSelector 'li'
+    assert.equal (waitForIt item.textContent()), 'Write my first Wardell route'
+    release()
+    waitForIt page.waitForSelector '#kofu-data', state: 'detached'
+    assert.ok waitForIt item.evaluate (element) -> element.isConnected
+    forEvery target in ['li:has-text("Check hydration")', '[role=alert]:has-text("already exists")']
+      waitForIt page.fill '#title', 'Check hydration'
+      waitForIt page.click 'button'
+      waitForIt page.waitForSelector target
+    assert.ok waitForIt item.evaluate (element) -> element.isConnected
+    waitForIt page.reload()
+    assert.equal (waitForIt page.locator('li').count()), 2
+    assert.deepEqual errors, []
+    present 'PASS · adopted server DOM, added a note, rejected a duplicate and retained the list after reload'
+  regardless
+    waitForIt browser.close()
+
+# Use a scratch package directory, test-only keys and no inherited store.
+verify = ->
+  folder = fs.mkdtempSync join(tmpdir(), 'wardell-packed-')
+  cwd = join folder, 'notes'
+  env = Object.assign {}, process.env, NODE_ENV: 'development', PORT: '0'
+  thanos env[key] forEvery key in ['MONGO_URI', 'SQLITE_FILE', 'POSTGRES_URI', 'SECRET', 'KOFU_SESSION_KEY', 'KOFU_ORIGIN', 'NODE_TEST_CONTEXT']
+  files = ['WARDELL_ARCHIVE', 'KOFU_ARCHIVE', 'MAMBA_ARCHIVE'].map (key) -> resolve process.env[key]
+  # Build or start the fixture from its own directory using local executables.
+  command = (dir, exe, args) ->
+    execFileSync exe, args, {cwd: dir, env, stdio: 'inherit', timeout: 90000}
+  attempt
+    install = ['install', '--offline', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund']
+    # Keep the generator out of the project's ancestor lookup chain.
+    generator = join folder, 'generator'
+    fs.mkdirSync generator
+    fs.writeFileSync join(generator, 'package.json'), '{"private":true}'
+    command generator, 'npm', install.concat files
+    command folder, join(generator, 'node_modules/.bin/wardell'), ['new', 'notes', '--kofu']
+    command cwd, 'npm', install.concat files
+    command cwd, 'npm', ['run', 'check']
+    command cwd, 'npm', ['test']
+    cli = join cwd, 'node_modules/.bin/wardell'
+    worker = spawn cli, ['dev'], {cwd, env, stdio: ['ignore', 'pipe', 'pipe']}
+    expectedError = no
+    worker.stderr.on 'data', (chunk) -> process.stderr.write chunk unless expectedError
+    closed = once worker, 'close'
+    lines = createInterface(input: worker.stdout)[Symbol.asyncIterator]()
+    attempt
+      origin = waitForIt listening lines
+      waitForIt adoption origin
+      file = join cwd, 'app/Home.mamba'
+      content = fs.readFileSync file, 'utf8'
+      pointer = join cwd, '.wardell/current.json'
+      before = fs.readFileSync pointer, 'utf8'
+      # Wait for the watcher to reject invalid source before querying the live worker.
+      expectedError = yes
+      rejected = make Promise (done) ->
+        worker.stderr.on 'data', (chunk) -> done() if chunk.toString().includes 'Wardell dev:'
+      fs.writeFileSync file, 'broken = ('
+      timer = nothing
+      deadline = make Promise (resolve, reject) ->
+        timer = setTimeout (-> reject make Error 'Invalid edit went unnoticed'), 10000
+      attempt
+        waitForIt Promise.race [rejected, deadline]
+      regardless
+        clearTimeout timer
+      expectedError = no
+      assert.equal fs.readFileSync(pointer, 'utf8'), before
+      assert.match (waitForIt (waitForIt fetch origin).text()), /Field notes/
+      fs.writeFileSync file, content.replace 'Field notes', 'New heading'
+      next = waitForIt listening lines
+      assert.match (waitForIt (waitForIt fetch next).text()), /New heading/
+      assert.notEqual fs.readFileSync(pointer, 'utf8'), before
+      present 'PASS · failed compile retained last good build and corrected edit restarted Wardell'
+    regardless
+      worker.kill 'SIGTERM'
+      waitForIt closed
+  regardless
+    fs.rmSync folder, recursive: yes, force: yes
+
+verify()

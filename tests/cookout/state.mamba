@@ -1,0 +1,41 @@
+# Test-only bridge for the original direct seed and inspection calls.
+grab request from 'supertest'
+grab config from './config'
+grab {outbox} from './lib/mailer'
+grab {createCookout} from './wardell/app'
+grab {dashboard} from './wardell/data'
+grab models from './wardell/models'
+
+# A reset replaces the whole memory adapter instead of mutating private maps.
+app = nothing
+# Rebuild before each test so no role grants or memberships survive.
+reset = ->
+  outbox.clear()
+  app = createCookout mailer: outbox
+  return
+
+# Resolve the current handler for each request after beforeEach runs.
+api = -> request app.handler
+# Expose the active host to native assertions, including record deletion.
+current = -> app
+
+# Only the named admin fixture receives this trusted grant. It never runs
+# for direct registration requests, including the escalation regression test.
+grantFixture = (id) -> app.collection(models.User).update id, isAdmin: yes
+
+# Support the original password assertions without exposing a hash on HTTP.
+User =
+  # Read the stored digest only inside the test bridge.
+  findOne: (query) -> app.run ->
+    row = models.User.findOne query
+    Object.assign dashboard(row), password: row.password
+  # Seed a legacy hash or a server-managed permission outside the HTTP API.
+  findOneAndUpdate: (query, changes) -> app.run ->
+    models.User.update models.User.findOne(query)._id, changes
+
+# Seed a standalone resource, e.g. Table.create name: 'Brunch'.
+fixture = (Resource) -> create: (values) -> app.collection(Resource).create values
+Table = fixture models.Table
+Conversation = fixture models.Conversation
+Category = fixture models.Category
+share {current, api, reset, outbox, config, grantFixture, User, Table, Conversation, Category}

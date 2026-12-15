@@ -1,0 +1,157 @@
+# MongoDB stores the same plain records as memory. Each app owns a client,
+# and only the explicitly named database and Wardell collections are used.
+grab {schemaFor} from './schema'
+grab {collection} from './persistent'
+grab {predicate, duplicate} from './records'
+
+# Install the blueprint's exact ordered keys and equality predicate. A conflicting
+# existing index must fail startup. Never drop or rebuild an index implicitly.
+ensureIndexes = (table, schema) ->
+  forEvery entry in schema.indexes
+    options = unique: entry.unique
+    if Object.keys(entry.where).length
+      options.partialFilterExpression = predicate schema, entry.where
+    waitForIt table.createIndex entry.keys, options
+  return
+
+# Hide duplicate key values from callers. Preserve unrelated driver failures.
+translate = (error) ->
+  if error.code is 11000
+    duplicate Object.keys(error.keyPattern orElse {})
+  panic error
+
+# Resolve the active driver collection on each operation after a restart.
+storage = (table) ->
+  # Apply field selection at the database. Include temporary keys for joins.
+  options = (fields) ->
+    return {} unless fields
+    projection = {_id: 0}
+    projection[name] = 1 forEvery name in fields
+    {projection}
+  # Request only selected fields for a single match, e.g. an owner lookup.
+  one = (filter, fields) -> waitForIt table().findOne filter, options fields
+  # Push sorting and projection into the cursor before materializing the list.
+  many = (filter, keys, direction, fields) ->
+    query = table().find filter, options fields
+    if keys.length
+      sort = {}
+      sort[name] = direction forEvery name in keys
+      query.sort sort
+    waitForIt query.toArray()
+  # Only the schema-checked loader can supply this operator and association key.
+  batch = (key, ids, fields) ->
+    filter = {}
+    filter[key] = {$in: Array.from ids}
+    many filter, [], 0, fields
+  # Insert a detached record and translate duplicate-index failures to the common shape.
+  insert = (row) ->
+    attempt
+      waitForIt table().insertOne row
+    onFail error
+      translate error
+  # Match the expected revision as well as identity to avoid clobbering another writer.
+  replace = (filter, row) ->
+    attempt
+      result = waitForIt table().replaceOne filter, row
+      result.matchedCount is 1
+    onFail error
+      translate error
+  # Delete only a row still matching the supplied predicate.
+  remove = (filter) ->
+    outcome = waitForIt table().deleteOne filter
+    outcome.deletedCount is 1
+  {one, many, batch, insert, replace, remove}
+
+# One client per application, even when two apps reuse a descriptor. Expose
+# tables only after every index is ready. A failed open can be retried.
+session = (uri, owners, rule) ->
+  attempt
+    {MongoClient} = require 'mongodb'
+  onFail error
+    panic error unless error.code is 'MODULE_NOT_FOUND'
+    panic make Error 'MongoDB requires the optional mongodb driver. Install dependencies with npm install --include=optional.'
+  client = nothing
+  opening = nothing
+  closing = nothing
+  tables = make Map()
+  sources = make Map()
+  handles = make Map()
+  # Build one adapter per blueprint while deferring connection access until use.
+  bind = (owner) ->
+    # Require a connected collection so stale models cannot silently reconnect.
+    table = ->
+      panic make Error 'Connect Wardell before using MongoDB' unless client
+      handles.get owner
+    tables.set owner, collection owner, sources, rule?(owner), storage(table)
+  bind owner forEvery owner in owners
+
+  # Close a partially initialized pool on an invalid URI, unreachable server
+  # or incompatible schema. Leave existing database state in place.
+  open = ->
+    attempt
+      pool = make MongoClient uri, serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000
+    onFail
+      panic make TypeError 'Invalid MongoDB connection settings'
+    attempt
+      if pool.writeConcern?.w is 0
+        panic make TypeError 'Wardell requires acknowledged MongoDB writes'
+      waitForIt pool.connect()
+      db = pool.db()
+      # Reuse the indexed handles for this connection only. A failed open
+      # must never expose a partially initialized set of collections.
+      opened = make Map()
+      forEvery owner in owners
+        handle = db.collection "wardell_#{owner.name}"
+        waitForIt ensureIndexes handle, schemaFor(owner)
+        opened.set owner, handle
+      handles = opened
+      client = pool
+      return
+    onFail error
+      waitForIt pool.close()
+      translate error
+
+  # Open the Mongo client and prepare indexes before the app accepts traffic.
+  connect = ->
+    return Promise.reject make Error 'Database is closing' if closing
+    return Promise.resolve() if client
+    unless opening
+      opening = open().finally -> opening = nothing
+    opening
+
+  # Closing while a connection is pending must also release a successful
+  # late connection. A failed connection already owns its cleanup.
+  release = ->
+    if opening
+      attempt
+        waitForIt opening
+      onFail
+        return
+    pool = client
+    client = nothing
+    handles.clear()
+    waitForIt pool.close() if pool
+
+  # Release the app's own driver resources on shutdown or failed startup.
+  close = ->
+    unless closing
+      closing = release().finally -> closing = nothing
+    closing
+
+  # Integrate with the HTTP readiness deadline without changing liveness.
+  ready = (signal) ->
+    return no unless client
+    result = waitForIt client.db().command {ping: 1}, {signal}
+    result.ok is 1
+
+  {tables, connect, close, ready}
+
+# Require a database path to avoid silently writing to the driver's default.
+mongo = (uri) ->
+  unless typeof uri is 'string' and /^mongodb(?:\+srv)?:\/\/[^/?#]+\/[^/?#\s]+(?:\?[^#]*)?$/.test uri
+    panic make TypeError 'Expected a MongoDB URI with a database name'
+  # Give each application a fresh session, even if it reuses the same URI.
+  bindModels = (owners, rule) -> session uri, owners.slice(), rule
+  Object.freeze {bindModels}
+
+share {mongo}

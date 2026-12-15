@@ -1,0 +1,129 @@
+# Each app has its own asynchronous scope. Only operations descended from
+# the callback share a transaction. An unrelated request must acquire a slot.
+grab {AsyncLocalStorage} from 'node:async_hooks'
+grab {channel} from 'node:diagnostics_channel'
+grab {performance} from 'node:perf_hooks'
+grab {capacity, Unavailable} from './capacity'
+
+# Report timing only when observed. Never put values, table names or SQL
+# into diagnostics. Measure the driver round trip separately from admission.
+samples = channel 'wardell.sql.duration'
+# Measure a single driver call when diagnostics are enabled, omitting SQL and values.
+timed = (db, sql, values, read) ->
+  start = performance.now()
+  rows = waitForIt db.run sql, values, read
+  samples.publish {read: Boolean(read), ms: performance.now() - start}
+  rows
+
+# Validate bounds once when the adapter is declared, before opening any handle.
+settings = (options, pg) ->
+  limits = {maxQueue: 128, queueMs: 1000, transactionMs: 10000}
+  if pg
+    limits.poolSize = 10
+    limits.statementLimit = 0
+  otherwise
+    limits.busyTimeoutMs = 1500
+  unless options and Object.getPrototypeOf(options) is Object.prototype
+    panic make TypeError 'Expected SQL options'
+  forEvery key in Object.keys options
+    value = options[key]
+    minimum = if key in ['maxQueue', 'statementLimit'] then 0 otherwise 1
+    maximum = if key is 'poolSize' then 100 otherwise 60000
+    maximum = 512 if key is 'statementLimit'
+    unless Object.hasOwn(limits, key) and Number.isInteger(value) and minimum <= value <= maximum
+      panic make RangeError "Invalid SQL setting #{key}"
+    limits[key] = value
+  Object.freeze limits
+
+# Roll back callback failures and deadlines. Never automatically retry a
+# transaction, since a callback might also have performed external work.
+transact = (context, work, query, discard, begin, limits) ->
+  state = {ticket: {committed: no, active: yes}, pending: 0, failure: nothing}
+  # Serialize concurrent model calls on the leased client. PostgreSQL must
+  # not receive a second query or rollback while another query is running.
+  state.tail = Promise.resolve()
+  # Queue each read or edit on this transaction's connection. Reject late calls before they can use a returned lease.
+  state.run = (sql, values, read) ->
+    panic make Error 'Transaction ended' unless state.ticket.active
+    if state.pending > limits.maxQueue
+      state.failure = make Unavailable()
+      return Promise.reject state.failure
+    state.pending += 1
+    # Send the next queued statement only while its transaction is still active.
+    execute = ->
+      panic state.failure if state.failure
+      panic make Error 'Transaction ended' unless state.ticket.active
+      query sql, values, read
+    # Account for settlement so COMMIT cannot race an outstanding operation.
+    finish = -> state.pending -= 1
+    # Remember a failed query even when application code catches its rejection.
+    failed = (cause) ->
+      state.failure = cause
+      finish()
+    operation = state.tail.then execute
+    state.tail = operation.then finish, failed
+    operation
+  timer = nothing
+  waitForIt query begin
+  attempt
+    deadline = make Promise (resolve, reject) ->
+      # Signal an expired transaction so the owner can roll back rather than commit.
+      expire = -> reject make Unavailable()
+      timer = setTimeout expire, limits.transactionMs
+    result = waitForIt Promise.race [context.run(state, work), deadline]
+    state.ticket.active = no
+    panic state.failure if state.failure
+    panic make Error 'Await each transaction operation' if state.pending
+    waitForIt query 'COMMIT'
+    state.ticket.committed = yes
+  onFail issue
+    state.ticket.active = no
+    waitForIt state.tail
+    attempt
+      waitForIt query 'ROLLBACK'
+    onFail
+      discard()
+    panic issue
+  regardless
+    clearTimeout timer
+  result
+
+# Keep the context across reconnects so an expired callback cannot accidentally
+# write through a new connection. Shutdown rejects waiters and drains owners.
+sessionFor = (limits, pg) ->
+  context = make AsyncLocalStorage()
+  begin = if pg then 'BEGIN' otherwise 'BEGIN IMMEDIATE'
+  # A revision created in a transaction can only escape once COMMIT succeeds.
+  # Keep only the small ticket on records, never a driver or callback closure.
+  ticket = -> context.getStore()?.ticket
+  # Bind one connection generation to its admission queue and shutdown policy.
+  wrap = (db) ->
+    slots = if pg then limits.poolSize otherwise 8
+    gate = capacity slots, limits.maxQueue, limits.queueMs
+    # Use the current lease inside a transaction and a fresh permit outside one.
+    run = (sql, values, read) ->
+      state = context.getStore()
+      return state.run sql, values, read if state
+      gate.use ->
+        return timed db, sql, values, read if samples.hasSubscribers
+        db.run sql, values, read
+    # Run the callback once on one connection. Never replay its external side effects.
+    transaction = (work) ->
+      panic make Error 'Nested transactions are unsupported' if context.getStore()
+      # Borrow a dedicated client for BEGIN through COMMIT or ROLLBACK.
+      execute = -> db.borrow (query, discard) ->
+        transact context, work, query, discard, begin, limits
+      gate.use execute, not pg
+    # Probe the active database through its bounded pool.
+    ready = ->
+      rows = waitForIt gate.use -> db.run 'SELECT 1 AS ok', [], yes
+      rows[0].ok is 1
+    # Reject waiters before releasing the underlying pool or worker.
+    close = ->
+      waitForIt gate.drain()
+      waitForIt db.close()
+    {run, transaction, ready, close}
+  wrap.ticket = ticket
+  wrap
+
+share {settings, sessionFor}

@@ -1,0 +1,56 @@
+# One SQLite worker per application keeps lock waits and disk I/O off the
+# Node HTTP loop. The SQL scheduler holds its slot until a transaction ends.
+grab {join} from 'node:path'
+grab {Worker} from 'node:worker_threads'
+grab {Unavailable} from './capacity'
+
+# Start the dedicated worker and wait for layout validation before returning it.
+open = (filename, plans, limits) ->
+  busyTimeoutMs = limits.busyTimeoutMs
+  file = join __dirname, 'sqlite-worker.js'
+  worker = make Worker file, workerData: {filename, plans, busyTimeoutMs}
+  pending = make Map()
+  serial = 0
+  failed = no
+  # Reject outstanding requests when the worker cannot continue, including during startup.
+  fail = (issue) ->
+    failed = yes
+    entry.reject issue forEvery entry in Array.from pending.values()
+    pending.clear()
+  worker.on 'error', fail
+  worker.once 'exit', -> fail make Unavailable()
+  worker.on 'message', (message) ->
+    {id, result, error} = message
+    entry = pending.get id
+    return unless entry
+    pending.delete id
+    if error
+      if (error.errcode & 255) in [5, 6]
+        entry.reject make Unavailable()
+      otherwise
+        entry.reject Object.assign(make Error(error.message), error)
+    otherwise
+      entry.resolve result
+  waitForIt make Promise (resolve, reject) -> pending.set 0, {resolve, reject}
+  # Correlate each worker reply to its caller so overlapping reads resolve independently.
+  run = (sql, values = [], read = no) ->
+    make Promise (resolve, reject) ->
+      panic make Unavailable() if failed
+      serial += 1
+      id = serial
+      worker.postMessage {id, sql, values, read}
+      pending.set id, {resolve, reject}
+  # Lease the single worker to a transaction without interleaving another owner.
+  borrow = (work) ->
+    # Retire a worker that cannot safely resume after a transaction failure.
+    discard = -> worker.terminate()
+    work run, discard
+  # Request database shutdown and release the worker's remaining resources.
+  close = ->
+    attempt
+      waitForIt run nothing unless failed
+    regardless
+      waitForIt worker.terminate()
+  {run, borrow, close}
+
+share {open}

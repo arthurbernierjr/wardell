@@ -1,0 +1,38 @@
+# Only an item ID and quantity are editable. Ownership comes from the
+# authenticated user and the first price quote comes from the menu.
+grab {input} from '@codecomeup/wardell'
+grab Cart from '../services/Cart.mamba'
+grab {receipt} from '../views/receipt.mamba'
+
+noFields = input.empty()
+itemKey = input.objectId()
+quantity = input.object
+  itemId: itemKey
+  newQty: input.integer min: 0, max: 99
+
+# Read the signed-in customer's current cart without accepting a supplied owner.
+cart = (ctx) ->
+  receipt waitForIt Cart.current ctx.user._id
+
+# Resolve the item from the menu so a client cannot set its own price.
+add = (ctx) ->
+  ctx.body noFields
+  itemId = ctx.param 'id', itemKey
+  receipt waitForIt Cart.add ctx.user._id, itemId
+
+# Read the new quantity before applying the cart's removal or update rule.
+change = (ctx) ->
+  edit = ctx.body quantity
+  receipt waitForIt Cart.change ctx.user._id, edit.itemId, edit.newQty
+
+# Let the cart service decide whether this open order can still be paid.
+checkout = (ctx) ->
+  ctx.body noFields
+  receipt waitForIt Cart.checkout ctx.user._id
+
+# Return paid receipts belonging to the caller only.
+history = (ctx) ->
+  paid = waitForIt Cart.history ctx.user._id
+  _.map paid, receipt
+
+share {cart, add, change, checkout, history}

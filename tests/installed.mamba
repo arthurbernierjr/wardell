@@ -1,0 +1,90 @@
+# Install the real CLI, then generate projects beside it, never underneath
+# its node_modules. A missing runtime dependency must fail here.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {execFileSync} from 'node:child_process'
+grab {randomUUID} from 'node:crypto'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {withPostgres} from './cafe/sql'
+grab {withMongo} from './cafe/mongo'
+grab manifest from '../package.json'
+
+# Explicit file inputs only. No inherited database, module lookup path,
+# compiler hooks or production keys belong to a consumer smoke test.
+environment = ->
+  env = Object.assign {}, process.env, NODE_ENV: 'development', PORT: '0'
+  forEvery key in ['MONGO_URI', 'POSTGRES_URI', 'SQLITE_FILE', 'NODE_PATH', 'NODE_OPTIONS', 'SECRET', 'NODE_TEST_CONTEXT', 'KOFU_SESSION_KEY', 'KOFU_ORIGIN']
+    thanos env[key]
+  env
+# Run each command from the external consumer with only the intended environment.
+invoke = (cwd, env, exe, args) ->
+  execFileSync exe, args, {cwd, env, encoding: 'utf8', timeout: 90000, stdio: ['ignore', 'pipe', 'inherit']}
+
+# No links into Wardell's source tree or the generator's dependencies.
+install = (cwd, env, archives, lite) ->
+  args = ['install', '--ignore-scripts', '--offline', '--no-audit', '--no-fund', '--no-save', '--omit=dev']
+  args.push '--omit=optional' if lite
+  invoke cwd, env, 'npm', args.concat archives
+  packageRoot = join cwd, 'node_modules/@codecomeup/wardell'
+  assert.equal fs.realpathSync(packageRoot), packageRoot
+  assert.equal fs.existsSync(join(cwd, 'node_modules/pg/package.json')), not lite
+  assert.equal fs.existsSync(join(cwd, 'node_modules/mongodb/package.json')), not lite
+  cli = join cwd, 'node_modules/.bin/wardell'
+  assert.equal invoke(cwd, env, cli, ['--version']).trim(), manifest.version
+  cli
+
+# Run CLI checks and the generated test suite before touching the disposable
+# database. The consumer script runs inside the generated project's directory.
+verify = (base, cli, archives, name, config, fullstack, lite) ->
+  env = environment()
+  args = ['new', name]
+  args.push '--kofu' if fullstack
+  invoke base, env, cli, args
+  app = join base, name
+  # Reopen the generated manifest after installation to catch changed dependencies.
+  read = -> fs.readFileSync join(app, 'package.json'), 'utf8'
+  before = read()
+  dependencies = JSON.parse(before).dependencies
+  assert.equal dependencies[manifest.name], manifest.version
+  forEvery value in Object.values dependencies
+    assert.match value, /^[~^]?\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/
+  local = install app, env, archives, lite
+  assert.equal read(), before
+  invoke app, env, local, ['check']
+  table = JSON.parse invoke(app, env, local, ['routes', '--json'])
+  assert.equal table.length, if fullstack then 2 otherwise 3
+  # The reference's test must also work when only the archive is present.
+  guide = fs.readFileSync join(app, 'node_modules/@codecomeup/wardell/docs/reference.md'), 'utf8'
+  block = /\x60{3}mamba\n([\s\S]*?)\x60{3}/.exec guide
+  fs.writeFileSync join(app, 'tests/prices.spec.mamba'), block[1]
+  invoke app, env, 'npm', ['test']
+  Object.assign env, config, NODE_ENV: 'production', KOFU_ORIGIN: 'http://127.0.0.1:3000', KOFU_SESSION_KEY: randomUUID()
+  invoke app, env, local, ['seed'] forEvery i in [1, 2]
+  fs.copyFileSync join(__dirname, 'consumer.mamba'), join(app, 'consumer.mamba')
+  result = invoke app, env, join(app, 'node_modules/.bin/mamba'), ['--strict', 'consumer.mamba']
+  assert.match result, /PASS installed consumer/
+  present "PASS #{name} · installed CLI, portable manifest, strict check, tests, seed, persistence and conflict"
+
+# SQLite deliberately runs without either optional driver. PostgreSQL
+# exercises a full-stack installation with the Kofu and compiler archives.
+run = ->
+  base = fs.mkdtempSync join(tmpdir(), 'wardell release ')
+  attempt
+    archive = resolve process.env.WARDELL_ARCHIVE
+    generator = join base, 'generator'
+    fs.mkdirSync generator
+    fs.writeFileSync join(generator, 'package.json'), '{"private":true}'
+    cli = install generator, environment(), [archive], yes
+    verify base, cli, [archive, resolve(process.env.MAMBA_ARCHIVE)], 'sqlite-notes', {SQLITE_FILE: join(base, 'notes.sqlite')}, no, yes
+    if process.env.WARDELL_MONGOD
+      waitForIt withMongo base, process.env.WARDELL_MONGOD, (uri) ->
+        verify base, cli, [archive, resolve(process.env.MAMBA_ARCHIVE)], 'mongo-notes', {MONGO_URI: uri}, no, no
+    if process.env.WARDELL_PG_BIN
+      archives = [archive, resolve(process.env.KOFU_ARCHIVE), resolve(process.env.MAMBA_ARCHIVE)]
+      waitForIt withPostgres process.env.WARDELL_PG_BIN, (settings) ->
+        verify base, cli, archives, 'kofu-pg-notes', settings, yes, no
+  regardless
+    fs.rmSync base, recursive: yes, force: yes
+
+run()

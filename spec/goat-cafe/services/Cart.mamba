@@ -1,0 +1,64 @@
+# The cart is an open order. Add one burger twice and the same line gains one unit. The menu must still list an item for the add button to work. A second customer gets a different cart. Only the first addition takes a menu snapshot. A later edit to the menu cannot rewrite that snapshot. This design keeps the quoted price until the customer removes the line.
+grab {problem} from '@codecomeup/wardell'
+grab LineItem from '../models/LineItem.mamba'
+grab Order from '../models/Order.mamba'
+grab Item from '../models/Item.mamba'
+grab {snapshot} from '../views/menu.mamba'
+
+# Locate the unpaid order for this customer without touching paid history.
+openFor = (userId :: String) ->
+  user: userId
+  isPaid: no
+
+# Resolve the current order, creating the first open cart when necessary.
+current = (userId :: String) ->
+  Order.findOrCreate openFor(userId), lineItems: []
+
+# A retry always targets the same open order, never its successor.
+revise = (userId, changeLines) ->
+  order = waitForIt current userId
+  Order.revise order, changeLines, guard: openFor(userId), retries: 3
+
+# Match the menu ID stored inside the line's immutable quote.
+findLine = (order, itemId) ->
+  _.find order.lineItems, (line) -> line.item._id is itemId
+
+# Increment a matching line or snapshot a new menu item on first use.
+add = (userId :: String, itemId :: String) ->
+  item = waitForIt Item.find itemId
+  panic problem 400, 'That item is off the menu.' unless item
+  revise userId, (order) ->
+    line = findLine order, itemId
+    if line
+      panic problem 400, 'Choose up to 99.' if line.qty >= 99
+      line.qty += 1
+    otherwise
+      order.lineItems.push make LineItem qty: 1, item: snapshot item
+    order
+
+# Set an absolute quantity. A zero removes the line rather than billing for it.
+change = (userId :: String, itemId :: String, newQty :: Int) ->
+  revise userId, (order) ->
+    line = findLine order, itemId
+    if line and newQty is 0
+      order.lineItems = _.reject order.lineItems, (row) -> row.item._id is itemId
+    otherwise if line
+      line.qty = newQty
+    order
+
+# This is the classroom checkout. It never charges a card.
+checkout = (userId :: String) ->
+  order = waitForIt Order.findOne openFor userId
+  panic problem 409, 'Your cart is empty.' unless order and order.canCheckout()
+  Order.revise order, markPaid, guard: openFor(userId), retries: 0
+
+# Return the edited order so a guarded revision can commit payment.
+markPaid = (order) ->
+  order.isPaid = yes
+  order
+
+# Find paid orders for one user and return their newest purchases first.
+history = (userId :: String) ->
+  Order.where(user: userId, isPaid: yes).latest 'updatedAt', '_id'
+
+share {current, add, change, checkout, history}

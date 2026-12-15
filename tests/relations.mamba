@@ -1,0 +1,174 @@
+# Exercise Wardell's public query interface with the exact Goat Cafe models.
+# These cases also enforce synchronous memory reads and fresh data per query.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {application, Model, Embedded} from '@codecomeup/wardell'
+grab {memory} from '@codecomeup/wardell/data'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab Order from '../spec/goat-cafe/models/Order.mamba'
+grab seed from '../spec/goat-cafe/database/seed.mamba'
+
+# Bind both ends of menu and order relationships inside an isolated app.
+cafe = -> application database: memory(), models: [Category, Item, User, Order]
+
+# A shared category must be independent across dishes and across repeated reads.
+test 'list by category, preserve IDs on detail and rerun after rename', ->
+  app = cafe()
+  waitForIt app.run seed
+  app.run ->
+    sandwiches = Category.findOne name: 'Sandwiches'
+    query = Item.where(category: sandwiches._id).withRelation 'category'
+    rows = query.ascending 'name'
+    assert.equal rows.length, 3
+    assert.ok rows[0].category areYouA Category
+    assert.equal rows[0].price(), 5.95
+    rows[0].category.name = 'Edited'
+    assert.equal rows[1].category.name, 'Sandwiches'
+    assert.equal Item.find(rows[0]._id).category, sandwiches._id
+    Category.update sandwiches._id, name: 'Lunch'
+    assert.equal query.latest('name')[0].category.name, 'Lunch'
+    assert.equal query.findOne(name: 'Taco'), nothing
+    assert.equal query.find(Item.findOne(name: 'Taco')._id), nothing
+
+# A filtered, single-record lookup must hydrate methods and keep the
+# category restriction. A projection of the same row returns only its fields.
+test 'a single result without joins stays scoped and independent', ->
+  cafe().run ->
+    group = Category.create name: 'Lunch'
+    dish = Item.create name: 'Soup', category: group._id, priceCents: 325
+    scoped = Item.where category: group._id
+    result = scoped.find dish._id
+    assert.equal result.price(), 3.25
+    result.name = 'Edited'
+    assert.deepEqual scoped.select('name').find(dish._id), {name: 'Soup'}
+    assert.equal Item.where(category: 'different').find(dish._id), nothing
+
+# A deleted reference and an omitted optional reference both resolve to null.
+test 'missing references, empty inverse lists and absent roots have distinct shapes', ->
+  cafe().run ->
+    group = Category.create name: 'Cold'
+    assert.deepEqual Category.withRelation('items').find(group._id).items, []
+    Item.create name: 'Water', category: group._id
+    Item.create name: 'Ice'
+    Category.delete group._id
+    query = Item.withRelation('category').select 'category.name'
+    assert.deepEqual query.all(), [{category: nothing}, {category: nothing}]
+    assert.equal query.find('absent'), nothing
+    assert.deepEqual query.where(name: 'Tea').all(), []
+
+# An inverse path can revisit its start once without implicitly loading a cycle.
+test 'nested paths hydrate methods, merge shared edges and stop where requested', ->
+  cafe().run ->
+    group = Category.create name: 'Drinks'
+    Item.create name: 'Tea', category: group._id, priceCents: 250
+    root = Category.withRelation('items').withRelation('items.category').find group._id
+    assert.ok root.items[0] areYouA Item
+    assert.equal root.items[0].price(), 2.5
+    assert.equal root.items[0].category.name, 'Drinks'
+    assert.equal root.items[0].category.items, missing
+    assert.doesNotThrow -> JSON.stringify root
+    assert.equal Category.find(group._id).items, missing
+    assert.throws (-> Category.withRelation 'items.category.items.category.items'), /four/
+
+# A projection of embedded quotes cannot gain sibling data, private credentials,
+# default fields, IDs or application methods as it travels through an inverse.
+test 'scope the customer, project immutable quotes and keep paid and open orders separate', ->
+  cafe().run ->
+    ada = User.create email: 'a@test.invalid', password: 'private'
+    bob = User.create email: 'b@test.invalid', password: 'other'
+    line = qty: 2, item: {name: 'Tea', priceCents: 0, category: 'cold'}
+    paid = Order.create user: ada._id, isPaid: yes, lineItems: [line]
+    Order.create user: bob._id
+    account = User.where(email: 'A@test.invalid').withRelation 'orders'
+    view = account.select('orders.isPaid', 'orders.lineItems.item.priceCents').select 'orders.lineItems.qty'
+    expected = {orders: [{isPaid: yes, lineItems: [{item: {priceCents: 0}, qty: 2}]}]}
+    assert.deepEqual view.find(ada._id), expected
+    assert.equal view.find(bob._id), nothing
+    accountRow = account.find ada._id
+    assert.equal accountRow.orders[0].totalQty(), 2
+    assert.equal accountRow.orders[0].lineItems[0].subtotal(), 0
+    assert.ok Object.isFrozen accountRow.orders[0].lineItems[0].item
+    assert.equal Order.withRelation('user').find(paid._id).user.password, missing
+    assert.equal User.find(ada._id).password, 'private'
+    assert.deepEqual Order.select('isPaid', 'lineItems.qty').findOne(user: bob._id), {isPaid: no, lineItems: []}
+    assert.throws (-> account.where email: bob.email), /Conflicting/
+    assert.throws (-> account.findOne email: bob.email), /Conflicting/
+
+# A foreign key may differ from both the target name and the inverse name.
+test 'multiple explicit associations resolve the right model and inverse key', ->
+  # Name a target independently of the foreign key used by its stories.
+  blueprint Writer inheritsFrom Model
+    @text 'name'
+    @hasMany 'work', model: 'Story', foreignKey: 'author'
+  # Declare an explicit link so loading does not rely on pluralization conventions.
+  blueprint Story inheritsFrom Model
+    @belongsTo 'author', model: 'Writer'
+    @belongsTo 'editor', model: 'Writer'
+  app = application database: memory(), models: [Story, Writer]
+  app.run ->
+    ann = Writer.create name: 'Ann'
+    ben = Writer.create name: 'Ben'
+    Story.create author: ann._id, editor: ben._id
+    credits = Story.withRelation('editor', 'author').select 'author.name', 'editor.name'
+    assert.deepEqual credits.all(), [{author: {name: 'Ann'}, editor: {name: 'Ben'}}]
+    writers = Writer.withRelation 'work.editor'
+    assert.deepEqual writers.find(ben._id).work, []
+    assert.equal writers.find(ann._id).work[0].editor.name, 'Ben'
+
+# No registration or query cache may leak across apps with identical blueprints.
+test 'a captured builder uses the originating store, even inside another application', ->
+  left = cafe()
+  right = cafe()
+  group = left.collection(Category).create name: 'Lunch'
+  left.collection(Item).create name: 'Tea', category: group._id
+  right.collection(Item).create name: 'Tea', category: group._id
+  query = left.run -> Item.withRelation 'category'
+  right.run ->
+    assert.equal Item.withRelation('category').all()[0].category, nothing
+    assert.equal query.all()[0].category.name, 'Lunch'
+
+# Invalid selectors must fail even on an empty store. A password anywhere in a
+# model graph is never a public projection, including nested embedded secrets.
+test 'reject private, malformed, unregistered and mismatched associations before reading', ->
+  cafe().run ->
+    forEvery path in ['password', 'orders', 'orders.user.password', 'orders.lineItems.item.cost', 'orders.totalQty', 'constructor', '__proto__', 'orders..user', 'orders.']
+      assert.throws (-> User.withRelation('orders.user').select path), TypeError
+    assert.throws (-> Item.withRelation 'priceCents'), /relation/
+    assert.throws (-> Item.select 'category.name'), /projection/
+    assert.throws (-> Item.select('category').withRelation 'category'), /inside/
+    assert.throws (-> Item.select()), /projection/
+    assert.throws (-> Item.withRelation()), /relation/
+    assert.throws (-> Item.withRelation ['category']), /path/
+  lone = application database: memory(), models: [Item]
+  assert.throws (-> lone.collection(Item).withRelation 'category'), /Register Category/
+  # Provide a parent for an inverse lookup with incomplete metadata.
+  blueprint Shelf inheritsFrom Model
+    @hasMany 'items', foreignKey: 'category'
+  app = application database: memory(), models: [Shelf, Item]
+  assert.throws (-> app.collection(Shelf).withRelation 'items'), /belong/
+  # Declare a relation that should fail during query planning.
+  blueprint Bad inheritsFrom Model
+  assert.throws (-> Bad.belongsTo 'writer', model: '../Writer'), /field name/
+  assert.throws (-> Bad.hasMany 'books', foreignKey: '__proto__'), /field name/
+
+# Embedding a credential inside a related model must not bypass redaction.
+test 'redact embedded passwords on hydrated relations and reject selection by path', ->
+  # Put a secret inside an embedded child to exercise recursive redaction.
+  blueprint Login inheritsFrom Embedded
+    @password 'secret'
+  # Group embedded credentials under a join target.
+  blueprint Member inheritsFrom Model
+    @embedsMany 'logins', Login
+  # Reach the member through a relation and inspect the attached copy.
+  blueprint Visit inheritsFrom Model
+    @belongsTo 'member'
+  app = application database: memory(), models: [Member, Visit]
+  app.run ->
+    member = Member.create logins: [{secret: 'test'}]
+    Visit.create member: member._id
+    visits = Visit.withRelation 'member'
+    assert.equal visits.all()[0].member.logins[0].secret, missing
+    assert.throws (-> visits.select 'member.logins.secret'), /projection/
+    assert.equal Member.find(member._id).logins[0].secret, 'test'

@@ -1,0 +1,170 @@
+# A single-process document collection. Every write validates and checks all
+# unique keys before publishing a new version. No await separates these steps.
+grab {schemaFor} from './schema'
+grab {queries} from './relations'
+grab {predicate, attributes, matches, duplicate, conflict, encode, revision, patch, keyedWrite} from './records'
+
+# Compute an ordered tuple for each qualifying record. JSON encoding avoids
+# delimiter collisions. A record outside a partial index reserves no slot.
+uniqueIndex = (schema, definition) ->
+  filter = predicate schema, definition.where
+  keys = Object.keys definition.keys
+  owners = make Map()
+  # Build the index key only for qualifying rows, e.g. an unpaid cart.
+  keyOf = (row) ->
+    return nothing unless row and matches row, filter
+    JSON.stringify keys.map (key) -> row[key]
+  # Stage the change before touching any index so a later collision leaves no residue.
+  prepare = (row, previous) ->
+    before = keyOf previous
+    after = keyOf row
+    if after exists and owners.has(after) and owners.get(after) isnt row._id
+      duplicate keys
+    # Apply only after the other indexes have approved the same candidate.
+    ->
+      owners.delete before if before exists
+      owners.set after, row._id if after exists
+      return
+  # Only use a partial index when the filter implies its predicate. A paid
+  # history lookup must not be limited to the current open order.
+  supports = (query) ->
+    return no unless matches query, filter
+    keys.every (key) -> Object.hasOwn query, key
+  # Return the one candidate owner ID for a fully specified unique tuple.
+  locate = (query) -> owners.get keyOf query
+  {prepare, supports, locate}
+
+# Sort detached query results. Equal values carry on to the next key, e.g.
+# latest 'updatedAt', '_id' gives deterministic order for timestamp ties.
+compareBy = (fields, direction) ->
+  (left, right) ->
+    forEvery name in fields
+      a = left[name]
+      b = right[name]
+      continue if a is b
+      return -direction if a is missing or a < b
+      return direction
+    0
+
+# collection returns a closed set of methods. The mutable rows and key maps
+# remain private to this application and never escape in a query result.
+collection = (Owner, sources, check) ->
+  schema = schemaFor Owner
+  rows = make Map()
+  issued = make WeakMap()
+  indexes = (uniqueIndex schema, entry forEvery entry in schema.indexes when entry.unique)
+  # Keep provenance off the model and out of JSON. A forged revision, edited
+  # ID or a record from a second app must never redirect a guarded update.
+  read = (row) ->
+    return nothing unless row
+    model = make Owner row
+    issued.set model, {id: row._id, version: row.__v}
+    model
+
+  # Query by exact ID or by equality on any subset of declared scalar fields.
+  find = (id) ->
+    panic make TypeError 'Expected a string ID' unless typeof id is 'string'
+    read rows.get id
+  # Exact ID and fully specified unique keys identify at most one row.
+  # Still check every condition for ownership and any additional filters.
+  candidates = (filter) ->
+    if Object.hasOwn filter, '_id'
+      row = rows.get filter._id
+      return if row then [row] otherwise []
+    forEvery slot in indexes when slot.supports filter
+      row = rows.get slot.locate filter
+      return if row then [row] otherwise []
+    Array.from rows.values()
+  # Apply remaining predicates even after an indexed lookup, e.g. owner plus order ID.
+  first = (filter) ->
+    forEvery row in candidates filter
+      return row if matches row, filter
+    nothing
+  # Normalize a filter and detach its first match before exposing it to the caller.
+  findOne = (values) -> read first predicate schema, values
+
+  # Match each set once. A belongsTo batch uses direct ID lookups. An
+  # inverse batch scans the collection once for all requested parents.
+  many = (filter, keys, direction) ->
+    result = candidates(filter).filter (row) -> matches row, filter
+    result.sort compareBy(keys, direction) if keys.length
+    result
+  # Resolve many relation IDs in one adapter call, e.g. categories for a menu.
+  batch = (key, ids) ->
+    if key is '_id'
+      return Array.from(ids).map((id) -> rows.get id).filter Boolean
+    Array.from(rows.values()).filter (row) -> ids.has row[key]
+  query = queries Owner, sources, {one: first, many, batch, read}
+
+  # Publish the row and index changes together. Return a detached hydrated
+  # record with the committed revision, or true when deleting a matched row.
+  commit = (previous, row) ->
+    id = if previous then previous._id otherwise row._id
+    result = if row then read row otherwise yes
+    changes = indexes.map (slot) -> slot.prepare row, previous
+    conflict() unless rows.get(id) is previous
+    apply() forEvery apply in changes
+    if row then rows.set id, row otherwise rows.delete id
+    result
+
+  # Validate nested records and assign managed metadata after a successful edit.
+  save = (model, previous) -> commit previous, encode schema, model, previous, check
+  # Validate writable fields before allocating a new row and its unique slots.
+  create = (values) -> save make Owner attributes(schema, values)
+
+  # Check the guard and version against the same stored record. A retry only
+  # replays a synchronous transformation on a newer version of that same ID.
+  revise = (record, change, options = {}) ->
+    {id, version, budget, guard} = revision Owner, issued, record, change, options
+    loop
+      current = rows.get id
+      conflict() unless current and matches current, guard
+      unless current.__v is version
+        conflict() unless budget > 0
+        budget -= 1
+        version = current.__v
+      candidate = read current
+      result = change candidate
+      panic make TypeError 'Return the edited record' unless result is candidate
+      continue unless rows.get(id) is current
+      return save candidate, current
+    return
+
+  # A patch can only touch declared fields. Save through the same guarded path.
+  update = (id, values) ->
+    changes = attributes schema, values
+    record = find id
+    return nothing unless record
+    revise record, patch Owner, changes
+
+  # Empty selectors and conflicting patch keys are ambiguous for a keyed write.
+  keyed = (selector, values, replace) ->
+    {filter, fields, changes} = keyedWrite schema, selector, values
+    current = first filter
+    unless current
+      return create Object.assign fields, changes
+    if replace then update current._id, changes otherwise read current
+
+  # Deletion releases unique slots only when the expected row still exists.
+  remove = (id) ->
+    panic make TypeError 'Expected a string ID' unless typeof id is 'string'
+    current = rows.get id
+    if current then commit current, nothing otherwise no
+
+  Object.freeze
+    create: create
+    find: find
+    findOne: findOne
+    where: query.where
+    withRelation: query.withRelation
+    select: query.select
+    all: query.all
+    update: update
+    delete: remove
+    # Apply changes on a match, or create the row from selector and changes together.
+    upsert: (selector, values) -> keyed selector, values, yes
+    # Reuse an existing match without overwriting edits, useful for menu seeds.
+    findOrCreate: (selector, values = {}) -> keyed selector, values, no
+    revise: revise
+
+share {collection}

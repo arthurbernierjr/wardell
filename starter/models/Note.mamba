@@ -1,0 +1,10 @@
+# Use the title as a unique key so the sample note can be seeded repeatedly.
+grab {Model} from '@codecomeup/wardell'
+
+# Use the normalized title as a unique key so a duplicate can become HTTP 409.
+blueprint Note inheritsFrom Model
+  @text 'title'
+  @unique ['title']
+  @timestamps()
+
+share Note

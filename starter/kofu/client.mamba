@@ -1,0 +1,6 @@
+# Attach handlers to the server-rendered list, preserving its initial data.
+grab {hydrate} from '@codecomeup/kofu/core'
+grab {routes} from './app/routes'
+grab './app/style.css'
+
+hydrate {routes}

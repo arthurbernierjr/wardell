@@ -1,0 +1,64 @@
+# Build the actual Kofu cafe components in a disposable Wardell project.
+# Adapt only the original webpack stylesheet imports and browser entry.
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {randomBytes} from 'node:crypto'
+grab {execFileSync} from 'node:child_process'
+grab assert from 'node:assert/strict'
+
+# Keep the reference typography without exposing the old webpack public tree.
+styles = (cwd, sass) ->
+  css = sass.compile(join(cwd, 'src/scss/styles.scss')).css
+  # Resolve a referenced asset inside the copied frontend during stylesheet assembly.
+  inline = (full, name, type) ->
+    font = fs.readFileSync join(cwd, 'public/fonts', name)
+    "url(data:font/#{type};base64,#{font.toString 'base64'})"
+  css.replace('#app', '#kofu').replace /url\(["']\/fonts\/([\w-]+\.(woff2|ttf))["']\)/g, inline
+
+# The cafe styles use distinct class names. Make the CSS module bindings
+# explicit so the server and browser render identical class attributes.
+assemble = (cwd, root, packages) ->
+  sass = require join(cwd, 'node_modules/sass')
+  css = [styles(cwd, sass)]
+  target = join root, 'app/kofu'
+  fs.mkdirSync target, recursive: yes
+  fs.cpSync join(cwd, 'src/utilities'), join(root, 'app/utilities'), recursive: yes
+  forEvery name in ['main.mamba', 'client.mamba']
+    fs.copyFileSync join(__dirname, 'kofu', name), join(root, name)
+  # Translate a module style reference for the isolated browser fixture.
+  moduleStyle = (full, name, file) ->
+    content = sass.compile(resolve(cwd, 'src/kofu', file), {charset: no}).css
+    css.push content
+    classes = {}
+    forEvery match in Array.from content.matchAll(/\.(\w[\w-]*)/g)
+      classes[match[1]] = match[1]
+    "#{name} = #{JSON.stringify classes}"
+  forEvery name in ['Auth', 'Order', 'client']
+    code = fs.readFileSync join(packages, "examples/cafe/#{name}.mamba"), 'utf8'
+    code = code.replace /^grab (\w+) from '([^']+\.module\.scss)'$/gm, moduleStyle
+    if name is 'client'
+      split = code.indexOf '\nstore = createStore'
+      assert.ok split > 0
+      code = code.slice(0, split) + '\nshare {routes, Shell}\n'
+      name = 'routes'
+    fs.writeFileSync join(target, "#{name}.mamba"), code
+  fs.writeFileSync join(root, 'app/style.css'), css.join '\n'
+
+# Install inside domain, never through the reference node_modules symlink.
+# Wardell itself resolves from the surrounding isolated fixture.
+integrated = (fixture) ->
+  {cwd, env} = fixture
+  root = join cwd, 'domain'
+  packages = resolve process.env.KOFU_PACKAGES
+  version = JSON.parse(fs.readFileSync(join(packages, 'server/package.json'), 'utf8')).version
+  archive = process.env.KOFU_ARCHIVE orElse join(packages, "dist/registry/codecomeup-kofu-#{version}.tgz")
+  fs.writeFileSync join(root, 'package.json'), '{"private":true}'
+  args = ['install', '--no-save', '--no-audit', '--no-fund', '--ignore-scripts', '--offline', archive, resolve(process.env.MAMBA_ARCHIVE)]
+  execFileSync 'npm', args, cwd: root, stdio: 'inherit', timeout: 90000
+  assemble cwd, root, packages
+  env.WARDELL_KOFU = 'yes'
+  env.KOFU_SESSION_KEY = randomBytes(32).toString 'hex'
+  env.KOFU_ORIGIN = 'http://127.0.0.1:3000'
+  execFileSync process.execPath, [join(env.WARDELL_PACKAGE, 'dist/wardell.js'), 'build'], {cwd: root, env, stdio: 'inherit', timeout: 60000}
+
+share {integrated}

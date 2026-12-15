@@ -1,0 +1,53 @@
+# The release inventory is deliberately independent of npm's glob matching.
+# A forgotten starter file, local note or retired build must fail the check.
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab fs from 'node:fs'
+grab {resolve, join} from 'node:path'
+grab manifest from '../package.json'
+
+root = resolve __dirname, '..'
+templates = [
+  'app.mamba', 'README.md', 'controllers/notes.mamba', 'database/seed.mamba'
+  'models/Note.mamba', 'routes/api.mamba', 'tests/notes.spec.mamba'
+  'kofu/README.md', 'kofu/app.mamba', 'kofu/client.mamba', 'kofu/main.mamba'
+  'kofu/app/Home.mamba', 'kofu/app/routes.mamba', 'kofu/app/style.css'
+  'kofu/tests/pages.spec.mamba'
+]
+
+# Keep distribution names in sync with the authored modules. Validate the
+# actual selected files, including things npm adds despite a files allowlist.
+inspect = (packed) ->
+  expected = ['LICENSE', 'README.md', 'package.json', 'docs/reference.md']
+  expected.push 'starter/' + name forEvery name in templates
+  forEvery name in fs.readdirSync(join(root, 'src')) when name.endsWith '.mamba'
+    assert.match name, /^[a-z][a-z0-9-]*\.mamba$/
+    expected.push 'src/' + name, 'dist/' + name.replace(/\.mamba$/, '.js')
+  files = _.pluck packed.files, 'path'
+  assert.deepEqual files.sort(), expected.sort(), 'Unexpected npm contents. Check files and rebuild from clean sources.'
+  forEvery name in files
+    path = join root, name
+    assert.ok fs.lstatSync(path).isFile(), name
+    source = fs.readFileSync path, 'utf8'
+    assert.ok not source.includes(root), "Checkout path in #{name}"
+    assert.ok not /\/(?:Users|home)\/[^/\s]+\/|BEGIN (?:RSA |EC )?PRIVATE KEY|npm_[a-zA-Z0-9]{30,}/.test(source), "Review private material in #{name}"
+  forEvery field in ['dependencies', 'optionalDependencies', 'devDependencies']
+    forEvery version in Object.values manifest[field]
+      assert.match version, /^[~^]?\d+\.\d+\.\d+$/, 'Expected a registry dependency'
+  assert.equal packed.name, manifest.name
+  assert.equal packed.version, manifest.version
+  assert.equal manifest.main, manifest.exports['.']
+  forEvery target in Object.values manifest.exports
+    assert.ok files.includes target.slice(2)
+  executable = manifest.bin.wardell
+  assert.ok files.includes executable
+  assert.ok fs.readFileSync(join(root, executable), 'utf8').startsWith '#!/usr/bin/env node\n'
+  packed
+
+# Skip lifecycle scripts during inspection so prepack cannot recurse.
+inventory = ->
+  args = ['pack', '--ignore-scripts', '--dry-run', '--json']
+  output = execFileSync 'npm', args, cwd: root, encoding: 'utf8', timeout: 45000
+  inspect JSON.parse(output)[0]
+
+share {inventory, inspect}

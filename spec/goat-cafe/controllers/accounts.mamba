@@ -1,0 +1,45 @@
+# Goat Cafe's browser reads the public user from its 24-hour token.
+# Registration and login share Wardell's bcrypt byte limit. Only registration
+# enforces the classroom signup minimum. Confirmation stays in the browser.
+grab {input, reply} from '@codecomeup/wardell'
+grab User from '../models/User.mamba'
+
+registration = input.object
+  name: input.text trim: yes, min: 1, max: 100
+  email: input.email normalize: yes
+  password: input.password min: 3, maxBytes: 72
+
+credentials = input.object
+  email: input.email normalize: yes
+  password: input.password forLogin: yes, maxBytes: 72
+
+# Keep the public token stable when the account gains a new field.
+identity = (user) ->
+  _id: user._id
+  name: user.name
+  email: user.email
+  createdAt: user.createdAt
+  updatedAt: user.updatedAt
+  __v: user.__v
+
+# Let the database settle concurrent signups and translate only an email conflict.
+register = (ctx) ->
+  details = ctx.body registration
+  attempt
+    user = waitForIt User.register details
+    ctx.auth.issue user: identity user
+  onFail issue
+    panic issue unless User.duplicate issue, 'email'
+    reply 400, code: 11000, msg: 'Email already registered.'
+
+# An unknown email and an incorrect password get the same response.
+login = (ctx) ->
+  details = ctx.body credentials
+  user = waitForIt User.authenticate details
+  if user then ctx.auth.issue user: identity user
+  otherwise reply 400, 'Bad Credentials'
+
+# Return the verified token's expiry as a portable timestamp for the client.
+expiration = (ctx) -> ctx.auth.expiresAt.toISOString()
+
+share {register, login, expiration}

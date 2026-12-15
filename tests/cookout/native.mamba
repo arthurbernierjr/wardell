@@ -1,0 +1,103 @@
+# Additional assertions that cannot be inferred from legacy response parity.
+grab {current} from '../state'
+grab {api, reset, register, account, bearer, config, outbox} from './helpers/api'
+grab {User, Edge} from '../wardell/models'
+
+beforeEach reset
+
+# Verify that real route declarations and writes belong to the same app.
+test 'Wardell owns the social graph and route table', ->
+  app = current()
+  expect(app.routes().length).toBeGreaterThan 70
+  ann = waitForIt register 'ann'
+  bob = waitForIt register 'bob'
+  waitForIt api().post('/users/follow/bob').set bearer ann.token
+  expect(app.collection(Edge).findOne({kind: 'follow', source: ann.id, target: bob.id})).toBeTruthy()
+  app.collection(User).delete ann.id
+  expect((waitForIt api().get('/me').set bearer ann.token).status).toBe 403
+  return
+
+# Even the configured leader address cannot self-provision a privileged account.
+test 'registration cannot mint admin access by email or by flags', ->
+  data = account 'boss', {email: config.leaderEmail, isAdmin: yes, hasInternalToolsAccess: yes}
+  res = waitForIt api().post('/register').send data
+  expect(res.status).toBe 201
+  expect(res.body.isAdmin).toBe no
+  expect(res.body.hasInternalToolsAccess).toBe no
+  expect((waitForIt api().get('/users/howMany').set bearer res.body.token).status).toBe 403
+  return
+
+# Check privacy on both the directory and the individual profile.
+test 'another viewer cannot collect emails, phones or push keys', ->
+  ann = waitForIt register 'ann'
+  waitForIt register 'bob', expoKey: 'private'
+  forEvery path in ['/users/list', '/users/read/bob']
+    res = waitForIt api().get(path).set bearer ann.token
+    expect(res.status).toBe 200
+    expect(res.text).not.toMatch /email|phoneNumber|expoKey|password|resetDigest/
+  return
+
+# Two competing submissions must consume one reset link exactly once.
+test 'only one reset succeeds and pre-reset tokens stop working', ->
+  ann = waitForIt register 'ann'
+  waitForIt api().post('/func/forgotpassword').send email: ann.email
+  path = outbox.last().text.split(' ').pop().replace '/reset/', '/func/'
+  # Send distinct candidate passwords through the same one-time link.
+  redeem = (password) -> api().post(path).send {password}
+  results = waitForIt Promise.all [redeem('change-one'), redeem('change-two')]
+  expect(results.map((res) -> res.status).sort()).toEqual [200, 403]
+  expect((waitForIt api().get('/me').set bearer ann.token).status).toBe 403
+  return
+
+# Route configuration owns the policy even when URL spelling varies.
+test 'the internal login policy stays attached to its registered handler', ->
+  data = account 'ann'
+  created = waitForIt api().post('/register/').send data
+  expect(created.body.completedAccount).toBe yes
+  forEvery path in ['/admin/login', '/ADMIN/login', '/admin/login/']
+    res = waitForIt api().post(path).send data
+    expect(res.status).toBe 403
+    expect(res.body.token).toBeUndefined()
+  return
+
+# Messages outlive deleted senders and a departed friend is no longer listed.
+test 'surviving users can still open their inbox and connections', ->
+  ann = waitForIt register 'ann'
+  bob = waitForIt register 'bob'
+  waitForIt api().post('/users/connections/request/bob').set(bearer ann.token).expect 200
+  waitForIt api().post('/users/connections/accept/ann').set(bearer bob.token).expect 200
+  waitForIt api().post('/func/message/bob').send({token: ann.token, username: 'ann', text: 'hello'}).expect 201
+  waitForIt api().post('/users/follow/bob').set(bearer ann.token).expect 200
+  current().collection(User).delete ann.id
+  inbox = waitForIt api().get('/func/messages').set(bearer bob.token).expect 200
+  expect(inbox.body[0].from).toBeNull()
+  expect(inbox.body[0].text).toBe 'hello'
+  connections = waitForIt api().get('/users/connections').set(bearer bob.token).expect 200
+  expect(connections.body).toEqual []
+  me = waitForIt api().get('/me').set(bearer bob.token).expect 200
+  expect(me.body.followerCount).toBe 0
+  expect(me.body.connections).toEqual []
+  return
+
+# Preserve Cookout's account type vocabulary at both write boundaries.
+test 'invalid profile categories never reach the store', ->
+  waitForIt api().post('/register').send(account 'ann', accountType: 'unknown').expect 400
+  ann = waitForIt register 'ann', accountType: 'individual'
+  waitForIt api().put('/users/update/ann').set(bearer ann.token).send({accountType: 'unknown'}).expect 400
+  expect(current().collection(User).find(ann.id).accountType).toBe 'individual'
+  return
+
+# A handler test alone would not detect a broken listener or shutdown.
+test 'the native factory owns startup, readiness and graceful stop', ->
+  app = current()
+  address = waitForIt app.start()
+  origin = "http://127.0.0.1:#{address.port}"
+  attempt
+    forEvery path in ['/_wardell/ready', '/health', '/forgotpassword']
+      response = waitForIt fetch origin + path
+      expect(response.status).toBe 200
+      waitForIt response.text()
+  regardless
+    waitForIt app.stop()
+  expect(app.status()).toBe 'idle'
+  return

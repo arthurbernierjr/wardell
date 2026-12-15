@@ -1,0 +1,7 @@
+# Measure every compiled runtime module, including the CLI, in a fresh
+# V8 session. The external consumer and full cafe matrix run separately.
+grab {execFileSync} from 'node:child_process'
+forEvery key in ['WARDELL_MONGOD', 'WARDELL_PG_BIN']
+  panic make Error "Configure #{key} for disposable coverage databases" unless process.env[key]
+forEvery suite in ['test', 'test:mongo', 'test:sql', 'test:production']
+  execFileSync 'npm', ['run', suite], {stdio: 'inherit', timeout: 240000}

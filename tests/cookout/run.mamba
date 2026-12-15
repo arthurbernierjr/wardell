@@ -1,0 +1,69 @@
+# Install the archives in a temporary parent, then run Cookout's original
+# specifications against Wardell. No original controller or model is copied.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab dependencies from './dependencies'
+grab {tmpdir} from 'node:os'
+grab {execFileSync} from 'node:child_process'
+
+# Only the test process gets these substitutions. The old store remains
+# available to its standalone unit tests and is absent from the new app.
+prepare = (base, root) ->
+  kitchen = join base, 'kitchen'
+  fs.mkdirSync kitchen
+  forEvery name in ['package.json', 'config.mamba', 'lib', 'public', 'views', 'tdd']
+    fs.cpSync join(root, name), join(kitchen, name), recursive: yes
+  forEvery name in ['wardell', 'controllers', 'models']
+    fs.mkdirSync join kitchen, name
+  forEvery file in fs.readdirSync(join(root, 'wardell')) when file.endsWith '.mamba'
+    fs.copyFileSync join(root, 'wardell', file), join(kitchen, 'wardell', file)
+  dependencies root, kitchen
+  fs.copyFileSync join(__dirname, 'state.mamba'), join(kitchen, 'state.mamba')
+  fs.copyFileSync join(__dirname, 'native.mamba'), join(kitchen, 'tdd/native.spec.mamba')
+  fs.writeFileSync join(kitchen, 'app.mamba'), """
+    grab {createCookout} from './wardell/app'
+    # Expose the Wardell handler to the original standalone boot check.
+    createApp = -> createCookout().handler
+    share {createApp}
+    """
+  # Reproduce the original password prehash independently. A change in the
+  # native login service must not also change this legacy fixture.
+  fs.writeFileSync join(kitchen, 'controllers/auth.mamba'), """
+    grab {createHmac} from 'node:crypto'
+    grab config from '../config'
+    # Use the historical hexadecimal HMAC before bcrypt applies its salt.
+    hash = (password) -> createHmac('sha256', config.secret).update(password).digest 'hex'
+    share {hash}
+    """
+  fs.writeFileSync join(kitchen, 'models/user.mamba'), "grab {User} from '../state'\nshare {User}\n"
+  forEvery name in ['Table', 'Conversation', 'Category']
+    fs.writeFileSync join(kitchen, "models/#{name.toLowerCase()}.mamba"), "grab {#{name}} from '../state'\nshare #{name}\n"
+  # Keep the original account and login helpers. Seed the explicit boss
+  # fixture after registration, outside the endpoint and before its next call.
+  path = join kitchen, 'tdd/helpers/api.mamba'
+  original = fs.readFileSync path, 'utf8'
+  assert.ok original.includes('BUILD = config.allowedBuilds[0]') and original.includes('  Object.assign {id: res.body._id}')
+  helpers = original.slice original.indexOf 'BUILD = config.allowedBuilds[0]'
+  header = "grab {api, reset, outbox, config, grantFixture} from '../../state'\n"
+  helpers = helpers.replace '  Object.assign {id:', "  grantFixture res.body._id if name is 'boss' and extra?.email is config.leaderEmail\n  Object.assign {id:"
+  fs.writeFileSync path, header + helpers.replace('app, api', 'api').replace('BUILD, store', 'BUILD')
+  kitchen
+
+# A fresh install catches missing exports and accidental sibling imports.
+run = ->
+  root = resolve process.env.COOKOUT_DIR
+  assert.equal require(join(root, 'package.json')).name, 'mamba-cookout'
+  archives = ['WARDELL_ARCHIVE', 'MAMBA_ARCHIVE'].map (key) -> resolve process.env[key]
+  base = fs.mkdtempSync join(tmpdir(), 'wardell-native-')
+  env = {PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: 'test'}
+  attempt
+    fs.writeFileSync join(base, 'package.json'), '{"private":true}'
+    flags = ['install', '--offline', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund']
+    execFileSync 'npm', flags.concat(archives), {cwd: base, env, stdio: 'inherit', timeout: 90000}
+    cwd = prepare base, root
+    execFileSync 'node_modules/.bin/jest', ['--runInBand', '--no-cache'], {cwd, env, stdio: 'inherit', timeout: 150000}
+  regardless
+    fs.rmSync base, recursive: yes, force: yes
+
+run()

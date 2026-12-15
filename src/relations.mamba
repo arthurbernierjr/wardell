@@ -1,0 +1,238 @@
+# Compile explicit paths into a finite tree of batched reads. Each application
+# supplies its own loaders. No records or pending requests live on a blueprint.
+grab {schemaFor} from './schema'
+grab {column, predicate} from './records'
+
+# Both adapters run the same plan. In memory the entire chain stays synchronous.
+after = (value, next) -> if value areYouA Promise then value.then next otherwise next value
+
+# A declaration may name its target explicitly, e.g. a post belongs to an
+# author whose model is User. Otherwise match category or items by convention.
+targetName = (field) ->
+  return field.model if field.model
+  name = field.name
+  if field.kind is 'hasMany'
+    name = if /ies$/.test(name) then name.slice(0, -3) + 'y' otherwise name.replace /s$/, ''
+  name[0].toUpperCase() + name.slice 1
+
+# Resolve only requested relations. An app that stores foreign IDs without
+# loading those models can still open. Check both ends before reading any data.
+edgeFor = (sources, owner, name) ->
+  schema = schemaFor owner
+  field = schema.fields[name]
+  unless Object.hasOwn(schema.fields, name) and field.kind in ['belongsTo', 'hasMany']
+    panic make TypeError "Unknown relation #{owner.name}.#{name}"
+  target = targetName field
+  source = sources.get target
+  panic make TypeError "Register #{target} to load #{owner.name}.#{name}" unless source
+  many = field.kind is 'hasMany'
+  key = '_id'
+  if many
+    key = field.foreignKey orElse (owner.name[0].toLowerCase() + owner.name.slice(1))
+    inverse = schemaFor(source.owner).fields[key]
+    unless inverse?.kind is 'belongsTo' and targetName(inverse) is owner.name
+      panic make TypeError "Expected #{target}.#{key} to belong to #{owner.name}"
+  {source, many, key, name}
+
+# A plan holds only schema information and the fields needed from this table.
+# Keep association keys available for grouping even if the caller omits them.
+nodeFor = (owner) -> {owner, edges: make Map(), keys: make Set()}
+
+# Explicit paths allow revisiting a model without following inverse links forever.
+partsOf = (path) ->
+  unless typeof path is 'string' and /^[a-zA-Z_][a-zA-Z_0-9]*(\.[a-zA-Z_][a-zA-Z_0-9]*)*$/.test path
+    panic make TypeError 'Expected a dotted field path'
+  path.split '.'
+
+# Add a relation path to the shared query tree, reusing common prefixes.
+include = (sources, node, path) ->
+  parts = partsOf path
+  panic make TypeError 'Load at most four relations per path' if parts.length > 4
+  forEvery name in parts
+    unless node.edges.has name
+      edge = edgeFor sources, node.owner, name
+      edge.child = nodeFor edge.source.owner
+      node.edges.set name, edge
+    node = node.edges.get(name).child
+  return
+
+# Validate one public leaf before execution. Embedded rows and frozen snapshots
+# stay in the parent document. Crossing a relation starts a different projection.
+allow = (node, parts) ->
+  schema = schemaFor node.owner
+  local = []
+  forEvery name, position in parts
+    last = position is parts.length - 1
+    if not local.length and node.edges.has name
+      edge = node.edges.get name
+      panic make TypeError "Select a field inside #{name}" if last
+      edge.selected = yes
+      node.keys.add if edge.many then '_id' otherwise name
+      edge.child.keys.add edge.key
+      node = edge.child
+      schema = schemaFor node.owner
+      continue
+    local.push name
+    field = schema.fields[name]
+    managed = name is '_id' or (name is '__v' and local.length is 1) or (schema.timestamps and name in ['createdAt', 'updatedAt'])
+    if field?.kind is 'embedsMany' and not last
+      schema = schemaFor field.model
+      continue
+    if field?.kind is 'snapshot' and position is parts.length - 2 and parts[position + 1] in field.fields
+      local.push parts[position + 1]
+      break
+    unless last and (managed or field?.kind in ['text', 'email', 'boolean', 'integer', 'belongsTo'])
+      panic make TypeError "Invalid projection #{parts.join '.'}. Select public fields and load relations first"
+  node.keys.add local.join '.'
+
+# A second tree describes the exact returned shape. Never spread a model into
+# public output. This removes even temporary IDs fetched for an inverse lookup.
+planFor = (sources, owner, paths, fields) ->
+  root = nodeFor owner
+  include sources, root, path forEvery path in paths
+  shape = make Map()
+  forEvery path in fields
+    parts = partsOf path
+    allow root, parts
+    branch = shape
+    forEvery name in parts
+      branch.set name, make Map() unless branch.has name
+      branch = branch.get name
+  {root, shape}
+
+# Preserve null references, empty arrays, zero and false. A missing optional
+# column stays absent. Each result is independent of storage and of its peers.
+project = (row, shape) ->
+  return row unless row exists and shape.size
+  return row.map((child) -> project child, shape) if Array.isArray row
+  output = {}
+  shape.forEach (branch, name) ->
+    if Object.hasOwn row, name
+      output[name] = project row[name], branch
+  output
+
+# A projection is a read-only view in the database sense. It has no revision
+# token. Unprojected children get real methods but never a password value.
+related = (Owner, row, selected) ->
+  return Object.assign({}, row) if selected
+  child = make Owner row
+  redact child
+
+# Remove credentials recursively, including those in embedded children of a joined row.
+redact = (child) ->
+  forEvery field in schemaFor(child.constructor).columns
+    if field.kind is 'password'
+      child[field.name] = missing
+    otherwise if field.kind is 'embedsMany'
+      redact entry forEvery entry in child[field.name]
+  child
+
+# One lookup per edge, regardless of parent count. Attach independent objects
+# even when two dishes share a category. A missing parent has no children.
+attach = (rows, edge, selected) ->
+  {name, many, key, child, source} = edge
+  local = if many then '_id' otherwise name
+  ids = make Set()
+  forEvery row in rows when typeof row[local] is 'string'
+    ids.add row[local]
+  fields = if selected then Array.from(child.keys) otherwise nothing
+  result = if ids.size then source.batch(key, ids, fields) otherwise []
+  after result, (matches) ->
+    groups = make Map()
+    forEvery match in matches
+      id = match[key]
+      if many
+        groups.set id, [] unless groups.has id
+        groups.get(id).push match
+      otherwise
+        groups.set id, match
+    descendants = []
+    # Detach each association so editing one dish's category cannot affect the next dish.
+    copy = (match) ->
+      record = related source.owner, match, selected
+      descendants.push record if child.edges.size
+      record
+    forEvery row in rows
+      bucket = groups.get row[local]
+      if many
+        row[name] = if bucket then bucket.map(copy) otherwise []
+      otherwise
+        row[name] = if bucket then copy(bucket) otherwise nothing
+    load descendants, child, selected
+
+# Sibling relations can load concurrently. Do not resolve a query until the
+# deepest explicitly requested association is ready.
+load = (rows, node, selected) ->
+  return rows unless rows.length and node.edges.size
+  pending = []
+  node.edges.forEach (edge) ->
+    return if selected and not edge.selected
+    work = attach rows, edge, selected
+    pending.push work if work areYouA Promise
+  if pending.length then Promise.all(pending).then(-> rows) otherwise rows
+
+# Each chained call captures a fresh filter and plan. Never let a subsequent
+# find or where replace a previously specified ownership restriction.
+combine = (schema, prior, values) ->
+  extra = predicate schema, values
+  forEvery key in Object.keys extra
+    if Object.hasOwn(prior, key) and prior[key] isnt extra[key]
+      panic make TypeError "Conflicting filter for #{key}"
+  Object.assign {}, prior, extra
+
+# Adapters supply raw reads and their own revision-aware hydrator. A selection
+# skips hydration so omitted fields cannot reappear through model defaults.
+queries = (owner, sources, adapter) ->
+  schema = schemaFor owner
+  sources.set owner.name, {owner, batch: adapter.batch}
+  # Return a new query view, preserving the original owner's restrictions.
+  build = (filter, paths, fields) ->
+    {root, shape} = planFor sources, owner, paths, fields
+    selected = fields.length > 0
+    columns = if selected then Array.from(root.keys) otherwise nothing
+    # Treat projections as partial data. Only full records should receive model defaults.
+    prepare = (row) -> if selected then Object.assign({}, row) otherwise adapter.read row
+    # Attach requested relations before trimming temporary join keys from projections.
+    finish = (rows) ->
+      hydrated = rows.map prepare
+      loaded = load hydrated, root, selected
+      return loaded unless selected
+      after loaded, (records) -> records.map (record) -> project record, shape
+    # Read one match without paying for a list when no relations are requested.
+    one = (values) ->
+      result = adapter.one combine(schema, filter, values), columns
+      after result, (row) ->
+        return nothing unless row
+        # A single-record lookup without joins needs neither a temporary
+        # list nor a copy for attaching related rows. Preserve projections.
+        unless root.edges.size
+          return if selected then project row, shape otherwise adapter.read row
+        after finish([row]), (records) -> records[0]
+    # Check sort keys before asking the adapter for rows, e.g. latest 'updatedAt'.
+    list = (keys, direction) ->
+      panic make TypeError 'Expected at least one sort field' if direction and not keys.length
+      column schema, key forEvery key in keys
+      after adapter.many(filter, keys, direction, columns), finish
+    Object.freeze
+      # Narrow an existing view, e.g. orders.where paid: yes.
+      where: (values = {}) -> build combine(schema, filter, values), paths, fields
+      # Request named associations in batches, e.g. items.withRelation 'category'.
+      withRelation: (names...) ->
+        panic make TypeError 'Expected a relation' unless names.length
+        build filter, paths.concat(names), fields
+      # Keep only declared result paths, e.g. items.select 'name', 'price'.
+      select: (names...) ->
+        panic make TypeError 'Expected a projection' unless names.length
+        build filter, paths, fields.concat(names)
+      # Find an ID inside this scope. Foreign rows remain invisible.
+      find: (id) -> one _id: id
+      findOne: one
+      # Fetch matching rows without imposing an order.
+      all: -> list [], 0
+      # Order by one or more keys, e.g. ascending 'name', '_id'.
+      ascending: (keys...) -> list keys, 1
+      # Order descending, e.g. latest 'createdAt', '_id' to break time ties.
+      latest: (keys...) -> list keys, -1
+  build {}, [], []
+
+share {queries}

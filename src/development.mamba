@@ -1,0 +1,77 @@
+# One development listener. Keep the previous worker alive until the next
+# browser and server bundles compile, then let Wardell drain it before rebinding.
+grab fs from 'node:fs'
+grab {spawn} from 'node:child_process'
+grab {once} from 'node:events'
+grab {randomBytes} from 'node:crypto'
+grab {build} from './kofu'
+
+# Start the Kofu development workflow with the app's own command arguments.
+developPages = (args, settings) ->
+  settings.PORT or= '3000'
+  settings.KOFU_ORIGIN or= "http://127.0.0.1:#{settings.PORT}"
+  settings.KOFU_SESSION_KEY or= randomBytes(32).toString 'hex'
+  worker = nothing
+  previous = nothing
+  timer = nothing
+  closed = no
+  busy = no
+  pending = no
+  watchers = []
+
+  # Never signal an already exited process. Wait for the socket to close.
+  stop = ->
+    if worker and worker.exitCode is nothing and worker.signalCode is nothing
+      exit = once worker, 'close'
+      worker.kill 'SIGTERM'
+      waitForIt exit
+    worker = nothing
+
+  # Serialize rebuilds. Collapse edits received during compilation into one retry.
+  refresh = ->
+    return if closed
+    if busy
+      pending = yes
+      return
+    busy = yes
+    attempt
+      folder = waitForIt build()
+      waitForIt stop()
+      # Only retire releases created by this watcher after draining its worker.
+      if previous
+        fs.rmSync previous, recursive: yes, force: yes
+      previous = folder
+      unless closed
+        worker = spawn process.execPath, args, env: settings, stdio: 'inherit'
+    onFail issue
+      console.error "Wardell dev: #{issue.message}"
+    regardless
+      # Closing during a failed rebuild still owes the last good worker a stop.
+      waitForIt stop() if closed
+      busy = no
+      if pending and not closed
+        pending = no
+        refresh()
+
+  # Only watch authored files. The generated release pointer must never
+  # trigger another build, and dependencies belong to the package manager.
+  changed = (kind, name) ->
+    return if closed or (name and not /\.(mamba|css|json)$/.test name)
+    clearTimeout timer
+    timer = setTimeout refresh, 120
+  watchers.push fs.watch '.', changed
+  forEvery dir in ['app', 'shared', 'routes', 'controllers', 'models', 'database'] when fs.existsSync dir
+    watchers.push fs.watch dir, {recursive: yes}, changed
+  # Shut down the watcher so later edits cannot restart the stopped app.
+  close = ->
+    return if closed
+    closed = yes
+    clearTimeout timer
+    watcher.close() forEvery watcher in watchers
+    waitForIt stop() unless busy
+  process.once 'SIGINT', close
+  process.once 'SIGTERM', close
+  waitForIt refresh()
+  return
+
+share {developPages}

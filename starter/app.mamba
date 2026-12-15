@@ -1,0 +1,22 @@
+# Every call builds a fresh API. Wardell owns the listener and its shutdown.
+grab {application, env} from '@codecomeup/wardell'
+grab {memory, configured} from '@codecomeup/wardell/data'
+grab Note from './models/Note.mamba'
+grab api from './routes/api.mamba'
+grab seed from './database/seed.mamba'
+
+# Start in memory for local experiments. A persistent store gets its sample
+# note only when you explicitly run wardell seed.
+createApp = (settings = process.env) ->
+  config = env settings
+  persistent = configured config
+  if config.get('NODE_ENV') is 'production' and not persistent
+    panic make Error 'Configure MONGO_URI, POSTGRES_URI or SQLITE_FILE before starting Wardell'
+  database = persistent orElse memory()
+  app = application port: config.port(), database: database, models: [Note]
+  app.seed seed, onBoot: not persistent
+  app.get '/', -> message: 'Wardell is running', notes: '/api/notes'
+  app.mount api
+  app
+
+share createApp

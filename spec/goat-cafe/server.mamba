@@ -1,0 +1,18 @@
+# Run from the cafe root. Use --seed for explicit database setup without HTTP.
+grab createCafe from './app.mamba'
+
+# Open the configured cafe and attach shutdown handling only in the executable.
+run = ->
+  app = createCafe()
+  if process.argv.includes '--seed'
+    attempt
+      waitForIt app.runSeed()
+    regardless
+      waitForIt app.stop()
+    return
+  address = waitForIt app.start()
+  process.once 'SIGTERM', app.stop
+  process.once 'SIGINT', app.stop
+  present "Goat Cafe listening at http://#{address.address}:#{address.port}"
+
+run()

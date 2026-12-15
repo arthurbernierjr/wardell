@@ -1,0 +1,84 @@
+# Wardell's HTTP entry point. The caller owns the process and chooses when to listen.
+grab {Model, Embedded, Account, catalog} from './models'
+grab {env} from './environment'
+grab {frontend} from './frontend'
+grab {input} from './input'
+grab {identityFor, writeRule} from './identity'
+grab {throttle} from './throttle'
+grab {bindings, current} from './bindings'
+grab {admission} from './capacity'
+grab express from 'express'
+grab {endpoint, sendFailure, problem, reply, readiness} from './responses'
+grab {registerRoutes, router} from './routes'
+grab {lifecycle} from './lifecycle'
+
+# application options -> a fresh, independently stoppable HTTP app.
+# Example: app = application port: 0, ready: -> database.connected
+application = (options = {}) ->
+  validationStatus = options.validationStatus orElse 400
+  unless validationStatus in [400, 422]
+    panic make TypeError 'validationStatus must be 400 or 422'
+  models = catalog options.models
+  {collection, run, connection} = bindings options.models orElse [], options.database, writeRule(options.auth)
+  identity = identityFor options.auth, collection
+  http = express()
+  http.disable 'x-powered-by'
+  routes = express.Router()
+  prepare = nothing
+  life = lifecycle http, options, connection, run, -> prepare?()
+  files = express.Router()
+  mounted = no
+  http.get '/_wardell/live', endpoint -> live: yes
+  http.get '/_wardell/ready', endpoint readiness(life, options, connection)
+  http.use admission(options.maxRequests orElse 512)
+  throttle http, options.authThrottle if options.authThrottle isnt missing
+  # A mounted app may need to verify a session before reading the body,
+  # or enforce its own byte limit. Only explicit false delegates parsing.
+  http.use express.json(limit: '100kb') unless options.json is no
+  http.use (req, res, next) -> run ->
+    current().identity = identity
+    next()
+  http.use routes
+  http.use files
+  http.use (req, res) -> res.status(404).json msg: 'Not found'
+  http.use (issue, req, res, next) -> sendFailure issue, req, res, next, validationStatus
+
+  app =
+    connect: life.connect
+    # Register a callback such as app.seed loadMenu before opening the listener.
+    seed: (work, settings) ->
+      life.seed work, settings
+      app
+    runSeed: life.runSeed
+    # Reserve the frontend slot for one server-rendered Kofu app before startup.
+    kofu: (settings) ->
+      panic make Error 'Register one frontend before startup' if mounted or life.status() isnt 'idle'
+      adapter = require('./kofu').integration settings
+      files.use adapter.handler
+      prepare = adapter.prepare
+      mounted = yes
+      app
+    # Serve a built directory, e.g. app.frontend 'public', after matching API routes.
+    frontend: (directory, settings) ->
+      panic make Error 'Register one frontend before startup' if mounted or life.status() isnt 'idle'
+      files.use frontend directory, settings
+      mounted = yes
+      app
+    start: life.start
+    stop: life.stop
+    status: life.status
+    collection: collection
+    # Preserve the request identity when called inside an authenticated route.
+    transaction: (work) ->
+      unless connection?.transaction and typeof work is 'function'
+        panic make TypeError 'Expected a SQL adapter and transaction callback'
+      if current()?.collection is collection
+        return connection.transaction work
+      run -> connection.transaction work
+    run: run
+    handler: http
+    # Inspect app.models().Order without getting a live database connection.
+    models: -> models
+  registerRoutes app, '/', routes, options.unauthorized, identity
+
+share {application, env, input, router, reply, problem, Model, Embedded, Account}

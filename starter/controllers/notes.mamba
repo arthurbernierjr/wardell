@@ -1,0 +1,23 @@
+# Check the submitted title before writing and expose only the public fields.
+grab {input, reply} from '@codecomeup/wardell'
+grab Note from '../models/Note.mamba'
+
+fields = input.object title: input.text trim: yes, min: 1, max: 120
+# Keep the public shape stable even if storage adds a revision or timestamps.
+summary = (note) -> id: note._id, title: note.title
+
+# GET /api/notes sorts by title using the active store’s text comparison rules.
+index = ->
+  notes = waitForIt Note.where({}).ascending 'title'
+  _.map notes, summary
+
+# POST /api/notes uses the store's unique index to settle concurrent submissions.
+create = (ctx) ->
+  attempt
+    note = waitForIt Note.create ctx.body fields
+    reply 201, summary note
+  onFail issue
+    panic issue unless issue.code is 11000
+    reply 409, msg: 'A note already has that title.'
+
+share {index, create}

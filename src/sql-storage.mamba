@@ -1,0 +1,131 @@
+# Compile Wardell's equality and relation plans to parameterized statements.
+# A model read requests ordered columns on PostgreSQL or rows on SQLite.
+grab {identifier} from './sql-schema'
+grab {duplicate} from './records'
+
+# Decode only requested columns. NULL is absence, never a model default.
+# PostgreSQL sends BIGINT as text, SQLite sends booleans as 0 or 1.
+decode = (kinds, data, fields) ->
+  row = {}
+  # Use the field order from this result, including partial and nested
+  # projections. Avoid constructing a throwaway pg object for every row.
+  keys = fields or Object.keys data
+  forEvery field, i in keys
+    name = if fields then field.name otherwise field
+    value = if fields then data[i] otherwise data[name]
+    keepGoing unless value exists
+    kind = kinds[name]
+    if kind is 'integer'
+      value = Number value
+      panic make RangeError 'Integer outside the Wardell range' unless Number.isSafeInteger value
+    otherwise if kind is 'boolean'
+      value = Boolean value
+    otherwise if kind in ['snapshot', 'embedsMany'] and typeof value is 'string'
+      value = JSON.parse value
+    row[name] = value
+  row
+
+# Return a fresh placeholder sequence for each statement, including the
+# revision and owner predicates appended after an UPDATE's assignments.
+parameters = (plan) ->
+  values = []
+  # Bind each value separately. A title containing a quote never becomes SQL syntax.
+  bind = (name, value) ->
+    if value is missing
+      value = nothing
+    otherwise if plan.kinds[name] in ['embedsMany', 'snapshot']
+      value = JSON.stringify value
+    otherwise if typeof value is 'boolean' and not plan.postgres
+      value = Number value
+    if typeof value is 'string' and value.includes '\x00'
+      panic make TypeError 'SQL text cannot contain a zero byte'
+    values.push value
+    if plan.postgres then '$' + values.length otherwise '?'
+  # Join exact column comparisons using the placeholders already allocated by bind.
+  where = (filter) ->
+    clauses = ("#{identifier key} = #{bind key, filter[key]}" forEvery key in Object.keys filter)
+    if clauses.length then ' WHERE ' + clauses.join(' AND ') otherwise ''
+  {values, bind, where}
+
+# Map native unique errors to the same field-only contract used by Account.
+# Do not copy the driver's message, SQL text or rejected values to the caller.
+translate = (plan, issue) ->
+  if issue.code is '23505' or issue.errcode in [1555, 2067]
+    forEvery entry in plan.indexes
+      if issue.constraint is entry.name or issue.message.includes("'#{entry.name}'")
+        duplicate entry.keys
+    duplicate ['_id']
+  panic issue
+
+# Adapt the compiled model layout to a statement runner for either SQL dialect.
+storage = (plan, run) ->
+  {names, kinds, table} = plan
+  allColumns = names.map(identifier).join ', '
+  # Nested paths share one JSON column. The relation planner prunes the
+  # requested leaves after decoding, including temporary keys for joins.
+  select = (fields) ->
+    return "SELECT #{allColumns} FROM #{table}" unless fields
+    columns = make Set()
+    columns.add identifier(field.split('.')[0]) forEvery field in fields
+    "SELECT #{Array.from(columns).join ', '} FROM #{table}"
+  # Decode stored values before they reach model hydration or projection.
+  rows = (sql, values) ->
+    if plan.postgres
+      result = waitForIt run sql, values, 'columns'
+      return result.rows.map (row) -> decode kinds, row, result.fields
+    data = waitForIt run sql, values, yes
+    data.map (row) -> decode kinds, row
+  # Limit an identity lookup to one row and request only necessary columns.
+  one = (filter, fields) ->
+    args = parameters plan
+    hits = waitForIt rows select(fields) + args.where(filter) + ' LIMIT 1', args.values
+    hits[0] orElse nothing
+  # Translate validated sort keys and projections into a single read.
+  many = (filter, keys, direction, fields) ->
+    args = parameters plan
+    sql = select(fields) + args.where(filter)
+    if keys.length
+      order = if direction is 1 then 'ASC NULLS FIRST' otherwise 'DESC NULLS LAST'
+      sql += ' ORDER BY ' + keys.map((key) -> "#{identifier key} #{order}").join ', '
+    rows sql, args.values
+  # Chunk wide relations so even SQLite builds with low variable limits
+  # can hydrate them. Deduplication happens in the shared relation planner.
+  batch = (key, ids, fields) ->
+    list = Array.from ids
+    result = []
+    offset = 0
+    while offset < list.length
+      args = parameters plan
+      slots = list.slice(offset, offset + 900).map (id) -> args.bind key, id
+      found = waitForIt rows "#{select fields} WHERE #{identifier key} IN (#{slots.join ', '})", args.values
+      result = result.concat found
+      offset += 900
+    result
+
+  # An edit is a single atomic compare-and-swap, even across
+  # separate processes. Never re-read a new cart to retry an old checkout.
+  write = (sql, values) ->
+    attempt
+      count = waitForIt run sql, values, no
+      count is 1
+    onFail issue
+      translate plan, issue
+  # Persist a new record with its initial version and encoded embedded values.
+  insert = (row) ->
+    args = parameters plan
+    slots = names.map (key) -> args.bind key, row[key]
+    write "INSERT INTO #{table} (#{allColumns}) VALUES (#{slots.join ', '})", args.values
+  # Update using the guarded filter so an outdated revision cannot win a second checkout.
+  replace = (filter, row, previous) ->
+    # Skip unchanged scalars and their indexes. Embedded data is re-encoded.
+    # The revision always changes, even if the edit was otherwise a no-op.
+    args = parameters plan
+    pairs = ("#{identifier key} = #{args.bind key, row[key]}" forEvery key in names when key isnt '_id' and (row[key] isnt previous[key] or kinds[key] in ['embedsMany', 'snapshot']))
+    write "UPDATE #{table} SET #{pairs.join ', '}#{args.where filter}", args.values
+  # Report whether a matching row was actually removed.
+  remove = (filter) ->
+    args = parameters plan
+    write "DELETE FROM #{table}#{args.where filter}", args.values
+  {one, many, batch, insert, replace, remove}
+
+share {storage}

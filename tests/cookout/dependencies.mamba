@@ -1,0 +1,20 @@
+# Cookout supplies its test tooling and middleware. Resolve the framework
+# and compiler from the verified archive install one directory above it.
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {createRequire} from 'node:module'
+grab assert from 'node:assert/strict'
+
+# Keep the checkout's own compiler or an old Wardell package off the lookup
+# path, including in the child process booted by the compile specification.
+dependencies = (root, kitchen) ->
+  modules = join kitchen, 'node_modules'
+  fs.mkdirSync modules
+  forEvery name in ['.bin', 'jest', 'bcryptjs', 'jsonwebtoken', 'cors', 'express', 'supertest']
+    fs.symlinkSync join(root, 'node_modules', name), join(modules, name), 'dir'
+  installed = createRequire join(kitchen, '../package.json')
+  lookup = createRequire join(kitchen, 'wardell/app.mamba')
+  forEvery name in ['@codecomeup/wardell', '@codecomeup/wardell/data', 'mambascript', 'mambascript/jest']
+    assert.equal lookup.resolve(name), installed.resolve(name), "Unexpected package resolution for #{name}"
+
+share dependencies

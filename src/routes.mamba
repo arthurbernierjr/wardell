@@ -1,0 +1,164 @@
+# Wardell routes compile to Express handlers at registration time. A group
+# changes the declaration scope, never the state of an in-flight request.
+grab {endpoint, problem} from './responses'
+grab context from './context'
+
+# Keep the installable route records private. routes() returns a detached list.
+definitions = make WeakMap()
+verbs = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']
+
+# Join /api and /items/:id once. Parameter names must remain unique across
+# nested prefixes, or a child could overwrite its parent's identifier.
+joinPath = (prefix, part) ->
+  panic make TypeError 'Expected a route path' unless typeof part is 'string'
+  path = [prefix, part].join('/').replace(/\/{2,}/g, '/').replace(/\/$/, '') or '/'
+  names = make Set()
+  forEvery segment in path.split('/') when segment
+    if /^:[a-zA-Z_][a-zA-Z_0-9]*$/.test segment
+      panic make Error "Duplicate parameter #{segment}" if names.has segment
+      names.add segment
+    otherwise unless /^[a-zA-Z0-9_.~-]+$/.test(segment) and segment isnt '.' and segment isnt '..'
+      panic make TypeError "Invalid route segment #{segment}"
+  path
+
+# requireUser consumes a verified identity established by earlier middleware.
+# No request headers, body fields or query values authorize a request here.
+requireUser = (message) ->
+  (req, res, next) ->
+    panic problem 401, message unless req.user
+    next()
+
+# Validate the actual chain during configuration. Error middleware belongs
+# on app.use, where Express can distinguish it from a regular request guard.
+middlewareList = (steps) ->
+  forEvery step in steps
+    unless typeof step is 'function' and step.length < 4
+      panic make TypeError 'Expected request middleware'
+  steps
+
+# routeInfo is safe to edit or log. Never expose handlers or their closures.
+routeInfo = (record) ->
+  method: record.verb.toUpperCase()
+  path: record.path
+  authenticated: record.steps.includes requireUser
+
+# install attaches an already checked declaration. Controllers receive one context.
+install = (target, record, guard) ->
+  chain = record.steps.map (step) -> if step is requireUser then guard otherwise step
+  chain.push endpoint(record.handler, context)
+  target[record.verb] record.path, chain...
+
+# registerRoutes decorates an app or standalone router with the same declarations.
+# App records are installed immediately. Standalone records are copied on mount.
+registerRoutes = (api, prefix, target, unauthorized = 'Unauthorized', identity) ->
+  panic make TypeError 'Expected a public unauthorized message' unless typeof unauthorized is 'string'
+  guard = if identity then identity.guard otherwise requireUser unauthorized
+  records = []
+  seen = make Set()
+  scope = path: joinPath('', prefix), steps: []
+  definitions.set api, records unless target
+
+  # Stage nested declarations until the enclosing group succeeds. A typo in the
+  # last route of a resource must not expose the first routes of that resource.
+  depth = 0
+  # Roll back all declarations in a failed group, including nested resources.
+  batch = (declare) ->
+    mark = records.length
+    depth += 1
+    attempt
+      declare()
+    onFail error
+      seen.delete record.key forEvery record in records.splice(mark)
+      panic error
+    regardless
+      depth -= 1
+    if target and depth is 0
+      install target, record, guard forEvery record in records.slice(mark)
+    api
+
+  # Each child adds middleware after its ancestors and before the final handler.
+  add = (verb, part, steps, handler) ->
+    path = joinPath scope.path, part
+    panic make TypeError 'Expected a controller function' unless typeof handler is 'function'
+    chain = scope.steps.concat middlewareList steps
+    key = verb + ' ' + path.toLowerCase().replace(/:[a-z0-9_]+/g, ':')
+    if target and verb in ['get', 'head'] and /^\/_wardell\/(live|ready)$/i.test path
+      panic make Error "Reserved health route #{path}"
+    panic make Error "Duplicate route #{verb} #{path}" if seen.has key
+    if verb is 'head' and seen.has(key.replace(/^head /, 'get '))
+      panic make Error 'Declare explicit HEAD before GET on the same path'
+    record = {verb, path, steps: chain, handler, key}
+    install target, record, guard if target and depth is 0
+    seen.add key
+    records.push record
+    api
+
+  # bindVerb creates a separate closure for each method, e.g. api.put path, guard, update.
+  bindVerb = (verb) ->
+    (part, handlers...) ->
+      handler = handlers.pop()
+      add verb, part, handlers, handler
+  api[verb] = bindVerb verb forEvery verb in verbs
+
+  # group '/shops/:shop', guard, (shop) -> shop.get '/cart', cart
+  # Restore the surrounding scope even if the callback rejects a declaration.
+  group = (part, callbacks...) ->
+    define = callbacks.pop()
+    unless typeof define is 'function' and define.constructor.name isnt 'AsyncFunction'
+      panic make TypeError 'Use a synchronous route group'
+    parent = scope
+    scope = path: joinPath(parent.path, part), steps: parent.steps.concat(middlewareList callbacks)
+    attempt
+      batch -> define api
+    regardless
+      scope = parent
+    api
+
+  api.group = group
+  # Use api.authenticated (secured) -> ... to guard every route in the group with the configured identity check.
+  api.authenticated = (define) -> group '/', requireUser, define
+
+  # Register only the actions supplied, keeping custom endpoints explicit.
+  api.resources = (part, actions) -> batch ->
+    mappings = [
+      ['get', '/', 'index']
+      ['post', '/', 'create']
+      ['get', '/:id', 'show']
+      ['put', '/:id', 'update']
+      ['patch', '/:id', 'update']
+      ['delete', '/:id', 'destroy']
+    ]
+    path = joinPath '', part
+    count = 0
+    forEvery [verb, suffix, name] in mappings when Object.hasOwn actions, name
+      add verb, joinPath(path, suffix), [], actions[name]
+      count += 1
+    panic make TypeError 'Expected at least one resource action' unless count
+    api
+
+  # The table describes explicit Wardell routes in dispatch order.
+  api.routes = -> records.map routeInfo
+  if target
+    # Application middleware and legacy Express apps stay in registration order.
+    api.use = (middleware) ->
+      panic make Error 'Pass middleware to the group directly' if depth
+      target.use middleware
+      api
+    # Mount a snapshot of a Wardell router, e.g. app.mount menu. An Express handler instead keeps its own routing rules.
+    api.mount = (child) ->
+      entries = definitions.get child
+      return api.use child unless entries
+      batch ->
+        forEvery record in entries
+          add record.verb, record.path, record.steps, record.handler
+  otherwise
+    # Router-local middleware applies to the declarations that follow it.
+    api.use = (step) ->
+      scope.steps.push middlewareList([step])[0]
+      api
+  api
+
+# router '/api' creates reusable route declarations without opening a listener.
+router = (prefix = '/') -> registerRoutes {}, prefix
+
+share {registerRoutes, router}

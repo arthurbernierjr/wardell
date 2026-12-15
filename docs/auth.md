@@ -22,7 +22,7 @@ Issue a signed token ─────────► Read the current customer by
 
 ## Run a small shop
 
-Save this as `shop.mamba` in a project with Wardell installed. Run `mamba shop.mamba`. The app prints its loopback address and port. This example uses a disposable key and an empty in-memory store on each start.
+Save this as `shop.mamba` in a project with Wardell installed. Run `./node_modules/.bin/mamba --strict shop.mamba`. The app prints its loopback address and port. This example uses a disposable key and an empty in-memory store on each start.
 
 ```mamba
 grab {application, Account, input, reply} from '@codecomeup/wardell'

@@ -114,6 +114,18 @@ heading = (full, level, title) ->
 # Keep a searchable paragraph for each section. The index travels with the
 # static site, including when someone opens a downloaded copy offline.
 entries = []
+# Match visible characters such as the quotes in @text 'name'.
+visibleText = (fragment) ->
+  plain = fragment.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+  plain.replaceAll('&#39;',"'").replaceAll('&quot;','"').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&')
+
+# Preserve example matches without letting them outrank the prose.
+indexSection = (href, title, html) ->
+  samples = Array.from html.matchAll /<pre>([\s\S]*?)<\/pre>/g
+  examples = (visibleText(sample[1]) forEvery sample in samples).join ' '
+  text = visibleText html.replace(/<pre>[\s\S]*?<\/pre>/g,' ')
+  entries.push [href,title,text,examples]
+
 # Three predictions based on the actual starter tests. No network or database.
 practice = """
 <div class="practice" hidden>
@@ -133,10 +145,10 @@ render = (guide, index) ->
   html = marked.parse source
   html = html.replace /href="([^"]+)"/g, (full, href) -> "href='#{link file, href}'"
   html = html.replace /<h([2-4])>(.*?)<\/h[2-4]>/g, heading
-  entries.push [id + '.html',label,source.slice(0,240).replace(/[#\[\]*]/g,' ')]
+  # Code above the first section belongs to the page itself.
+  indexSection id + '.html', label, html.split('<h2 id=')[0]
   forEvery match in Array.from html.matchAll /<h2 id='([^']+)'>(.*?)<\/h2>([\s\S]*?)(?=<h2 |$)/g
-    text = match[3].replace(/<pre>[\s\S]*?<\/pre>/g,' ').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
-    entries.push [id + '.html#' + match[1],label + ' / ' + match[2].replace(/<[^>]+>/g,''),text]
+    indexSection id + '.html#' + match[1], label + ' / ' + visibleText(match[2]), match[3]
   split = html.indexOf('</h1>') + 5
   body = html.slice(0, split) + diagram(guide) + html.slice(split)
   if id is 'index'

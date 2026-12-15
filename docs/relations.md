@@ -6,7 +6,7 @@ Goat Cafe stores one category ID on each dish. Rename the category today and the
 
 ## Try it in memory
 
-Save this as `menu.mamba` in an application with Wardell installed and run `mamba menu.mamba`.
+Save this as `menu.mamba` in an application with Wardell installed and run `./node_modules/.bin/mamba --strict menu.mamba`.
 
 ```mamba
 grab {application, Model} from '@codecomeup/wardell'

@@ -6,6 +6,8 @@ A reference to the current menu could give a different answer tomorrow. A snapsh
 
 ## Try a price change
 
+In a [generated API project](../README.md#create-an-api), save this as `quote.mamba` and run `./node_modules/.bin/mamba --strict quote.mamba`. Predict the subtotal before you run it. Which price does the line know about?
+
 ```mamba
 grab {application, Model, Embedded} from '@codecomeup/wardell'
 
@@ -61,7 +63,7 @@ The first call to `Cart.schema()`, construction of a cart, or registration in an
 
 Constructors reject undeclared keys, accept storage metadata `_id` and `__v`, and check supplied scalar types. Only missing values take defaults. `validate()` checks bounds and current field types recursively, allowing older data to be read before a write policy is applied. Omitted fields may remain absent. Neither step authenticates a caller, checks reference existence, or decides which inputs the caller may change. Build records from selected, trusted values.
 
-[Load relationships and select fields](relations.md) explains how to choose the returned fields and use a different model name or inverse key.
+[Query a collection](queries.md) to filter, sort and select its fields. For related records, see [how to choose fields and override relation names](relations.md).
 
 ## Inspect the catalog
 

@@ -9,6 +9,7 @@ sections = [
   ]]
   ['Handle requests', [
     ['routing', 'Routes & controllers', 'docs/routing.md', 'How does Wardell find a menu item?', 'GET', '/api/shops/main/items/42', 'Route', '/items/:id in the group', 'Controller', 'Read “42” from the path']
+    ['middleware', 'Middleware & errors', 'docs/middleware.md', 'Why does the same order get two different errors?', 'Order', 'Ask for 1.5 burgers', 'Closed counter', 'Stop at the counter · 409', 'Open counter', 'Check the quantity · 400']
     ['input', 'Validation', 'docs/input.md', 'Can a customer order half a burger?', 'Request', 'newQty = 1.5', 'Integer reader', 'Reject the fraction', '400 Bad Request', 'Leave the cart alone']
     ['auth', 'Authentication', 'docs/auth.md', 'What if a signed-in customer deletes their account?', 'Bearer token', 'Verify the signature', 'Account lookup', 'No matching user', '401 Unauthorized', 'Stop before the order']
     ['testing', 'HTTP tests', 'docs/testing.md', 'What does a request test exercise?', 'Client', 'Open a loopback port', 'Application', 'Run the actual route', 'Assertion', 'Check status and body']
@@ -16,6 +17,8 @@ sections = [
   ['Keep data', [
     ['models', 'Models & snapshots', 'docs/models.md', 'Which price belongs on yesterday’s receipt?', 'Order placed', 'Burger · $5.95', 'Menu updated', 'Burger · $8.00', 'Paid receipt', 'Still $5.95']
     ['memory', 'Memory', 'docs/memory.md', 'Can two test apps accidentally share a cart?', 'One blueprint', 'Declare Order once', 'Application A', 'Create a cart in memory', 'Application B', 'Its own store stays empty']
+    ['queries', 'Queries & sorting', 'docs/queries.md', 'Why does Soup come before Tea?', 'Three dishes', 'Tea, Soup and Rice', 'Filter rows', 'Only Ada’s waiting dishes', 'Sort by pickup', 'Soup at 2, Tea at 3']
+    ['writes', 'Writes & revisions', 'docs/writes.md', 'Will the second addition count?', 'Both tabs', 'Read one burger', 'Right tab', 'Add one and save two', 'Left tab', 'Retry on two and save three']
     ['relations', 'Relations', 'docs/relations.md', 'Why don’t 22 dishes need 22 category queries?', 'Read dishes', 'Collect 22 references', 'Group IDs', 'Keep 7 distinct categories', 'One batch', 'Attach a copy to each dish']
     ['mongo', 'MongoDB', 'docs/mongo.md', 'What survives a restart?', 'First process', 'Save the order', 'Restart', 'Close the old client', 'Next process', 'Find it in the same database']
     ['sql', 'PostgreSQL & SQLite', 'docs/sql.md', 'What stops a second checkout?', 'Two open tabs', 'Both read revision 3', 'First checkout', 'Write revision 4', 'Second checkout', 'Revision 3 no longer matches']
@@ -44,11 +47,14 @@ introductions =
   cli: 'Create a project, start it and find out which file runs when you type a command.'
   notes: 'Send your first note without a browser. Then ask the API for the saved list and compare the two responses.'
   routing: 'A method and a path tell Wardell which function to call. Follow a menu lookup to see where the item ID enters the picture.'
+  middleware: 'Follow a ticket through the counter check and the kitchen. Use the response to work out which function stopped the request.'
   input: 'Decide which quantities mean “change my order” and which ones should send a useful error back to the customer.'
   auth: 'Signing in answers “Who is this?” Checking who owns the order answers “Can they change it?” Your handler needs both answers.'
   testing: 'Use the test client to send two requests to the same checkout and check what happened to the order.'
   models: 'Separate the price you can change on the menu from the price you promised a customer.'
   memory: 'Run two copies of the cafe in one process. Which carts should each copy be able to see?'
+  queries: 'Build a pickup list for one customer. Choose the rows, the fields to display and the order of the dishes.'
+  writes: 'Use two copies of one cart to reproduce a stale edit. Try an addition again, then close the cart and see why the same retry must fail.'
   relations: 'Load the categories for a whole menu together, then match each dish to its category.'
   mongo: 'Close the database connection, open a fresh one and check that the receipt is still there.'
   sql: 'Follow a checkout through SQLite and PostgreSQL. See how the database decides which write wins when two tabs race.'

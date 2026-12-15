@@ -1,6 +1,8 @@
 # Exercise the generated handbook through Wardell. Inspect actual DOM targets
 # and both navigation layouts, including source pages that have no diagram.
 grab {application} from '@codecomeup/wardell'
+grab {execFileSync} from 'node:child_process'
+grab {cs2js} from 'mambascript'
 grab {join} from 'node:path'
 grab fs from 'node:fs'
 grab assert from 'node:assert/strict'
@@ -29,12 +31,22 @@ legible = ->
     panel = label.parentNode.querySelector('rect').getBoundingClientRect()
     box.left >= panel.left and box.right <= panel.right and box.height >= 11
 
+# Run the code readers can copy. Each lesson starts with a complete test
+# and ends with an indented exercise to append inside the same test.
+checkLesson = (page, id) ->
+  blocks = waitForIt page.locator('main pre code.language-mamba').allTextContents()
+  assert.equal blocks.length, 2, id
+  forEvery source in [blocks[0], blocks.join('\n')]
+    program = cs2js source, {bare: yes, modules: 'cjs', typeCheck: 'error'}
+    output = execFileSync process.execPath, ['-'], {cwd: __dirname, input: program, encoding: 'utf8', timeout: 20000}
+    assert.match output, /pass 1/, id
+
 # Follow local links and verify the active guide and diagram at both viewport sizes.
 check = ->
   folder = join __dirname, 'dist'
   files = fs.readdirSync(folder).filter (name) -> name.endsWith '.html'
   guides = sections.flatMap (group) -> group[1]
-  assert.equal guides.length, 25
+  assert.equal guides.length, 28
   host = application()
   host.frontend folder
   address = waitForIt host.start()
@@ -57,6 +69,17 @@ check = ->
     waitForIt page.locator('#results a').first().click()
     assert.ok page.url().endsWith '/todo.html'
     waitForIt page.locator('#find').click()
+    # Search a code-only identifier and follow its section link.
+    waitForIt page.locator('#term').fill 'ctx.state.counter'
+    waitForIt page.locator('#results a').first().click()
+    assert.ok page.url().endsWith '/middleware.html#run-three-requests'
+    waitForIt page.locator('#find').click()
+    # The memory example appears above its first section. A quoted
+    # field name should be searchable just as it appears in the browser.
+    waitForIt page.locator('#term').fill "addOne 'paid'"
+    waitForIt page.locator('#results a').first().click()
+    assert.ok page.url().endsWith '/memory.html'
+    waitForIt page.locator('#find').click()
     waitForIt page.locator('#term').fill 'zzzzzzz'
     assert.equal (waitForIt page.locator('#results a').count()), 0
     waitForIt page.keyboard.press 'Escape'
@@ -67,6 +90,8 @@ check = ->
     forEvery file in files
       response = waitForIt page.goto origin + file
       assert.equal response.status(), 200
+      if file in ['middleware.html', 'queries.html', 'writes.html']
+        waitForIt checkLesson page, file
       report = waitForIt page.evaluate inspect
       assert.ok report.fits, file
       targets.set file, report.anchors

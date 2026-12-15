@@ -1,6 +1,18 @@
 # Follow a request through Wardell
 
-Start with the [API starter](../README.md#create-an-api) or the [Kofu starter](../README.md#add-a-kofu-page). The examples below use a Wardell checkout. They follow a request into a controller, then a model, then a database. For a complete order, read the [Goat Cafe walkthrough](../spec/goat-cafe/README.md).
+Start with the [API starter](../README.md#create-an-api) or the [Kofu starter](../README.md#add-a-kofu-page). Follow a request into a controller, then a model, then a database. For a complete order, read the [Goat Cafe walkthrough](../spec/goat-cafe/README.md).
+
+## Learn in a generated project
+
+If you already created the [notes API](../README.md#create-an-api), try these three independent tests in its `tests` folder. Each starts with a complete example, then asks you to change one condition and predict the result. Run `npm test` after each change.
+
+| Question | Test | What to watch |
+| --- | --- | --- |
+| [Which check answered the request?](middleware.md) | `counters.spec.mamba` | The same JSON gets different responses at two counters. |
+| [Which dishes belong on the pickup list?](queries.md) | `pickup.spec.mamba` | A saved query reads fresh data after an update. |
+| [Can two open tabs lose an addition?](writes.md) | `cart.spec.mamba` | Retrying an edit works only while the same cart stays open. |
+
+The rest of this tour uses the Wardell repository for access to the cafe and framework test suites.
 
 ## Try the server
 
@@ -179,7 +191,7 @@ Use `mongo(process.env.MONGO_URI)` in place of `memory()` and await collection o
 
 ## Test a route
 
-`@codecomeup/wardell/testing` starts an idle app on a free loopback port. Save the example as `ticket.spec.mamba` and run `mamba --strict ticket.spec.mamba` after building the package.
+`@codecomeup/wardell/testing` starts an idle app on a free loopback port. Save the example as `ticket.spec.mamba` and run `./node_modules/.bin/mamba --strict ticket.spec.mamba` after building the package.
 
 ```mamba
 grab {test} from 'node:test'

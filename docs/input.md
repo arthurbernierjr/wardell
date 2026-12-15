@@ -6,7 +6,7 @@ A reader is a function that checks one piece of input. Define it once, then call
 
 ## Try the quantity reader
 
-In an app with Wardell installed, save this as `edit.mamba` and run `mamba edit.mamba`.
+In an app with Wardell installed, save this as `edit.mamba` and run `./node_modules/.bin/mamba --strict edit.mamba`.
 
 ```mamba
 grab {input} from '@codecomeup/wardell'

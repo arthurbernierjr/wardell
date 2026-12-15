@@ -6,7 +6,7 @@ The [Goat Cafe tests](../spec/goat-cafe/tests/cafe.spec.mamba) let two requests 
 
 ## Start with one request
 
-From a Wardell checkout, run `npm ci` and `npm run build`. Save this file as `ticket.spec.mamba` in the checkout root and run `./node_modules/.bin/mamba --strict ticket.spec.mamba`.
+In a [generated API project](../README.md#create-an-api), save this as `tests/ticket.spec.mamba` and run `npm test`. To run this test alone, use `./node_modules/.bin/mamba --strict tests/ticket.spec.mamba`.
 
 ```mamba
 grab {test} from 'node:test'
@@ -28,7 +28,7 @@ test 'a kitchen ticket needs a whole number of burgers', (t) ->
   assert.equal ticket.totalCents, 1190
 ```
 
-You should see one passing test. Change the expected total to 595 and run it again. The status check still passes because the kitchen accepted the ticket. The final assertion fails because the ticket contains two burgers. Restore 1190, then try changing the expected HTTP status to 200. This time the failure identifies `POST /tickets` and shows the expected and received statuses.
+Look for a passing test named **a kitchen ticket needs a whole number of burgers**. Change the expected total to 595 and run it again. The status check still passes because the kitchen accepted the ticket. The final assertion fails because the ticket contains two burgers. Restore 1190, then try changing the expected HTTP status to 200. This time the failure identifies `POST /tickets` and shows the expected and received statuses.
 
 The client starts a real HTTP listener on a free loopback port, even if the application normally binds elsewhere. The request goes through JSON parsing, middleware, validation, controller code and response serialization. A startup failure rejects `client app` before any request runs.
 

@@ -1,7 +1,14 @@
 # Preview only the generated handbook through the framework it documents.
 grab {application} from '@codecomeup/wardell'
 grab {join} from 'node:path'
-app = application port: Number(process.env.PORT orElse 0)
+# sitePort reads the numeric directory above the checkout, including a
+# suffix such as "3000-demo". An explicit PORT wins, even zero in tests.
+sitePort = ->
+  folder = process.cwd().split(require('node:path').sep).at(-3) or ''
+  digits = folder.match /^([1-9][0-9]{3,4})(?:-|$)/
+  Number(process.env.PORT ? digits?[1] ? 0)
+
+app = application port: sitePort()
 app.get '/', (ctx) -> ctx.response.redirect '/index.html'
 app.frontend join(__dirname, 'dist')
 address = waitForIt app.start()

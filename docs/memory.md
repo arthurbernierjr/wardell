@@ -2,7 +2,7 @@
 
 A customer opens the cafe on a laptop and a phone. Both tabs ask for a cart. They should see one open order, and checking out from both tabs should produce just one receipt.
 
-This example uses a partial unique index to limit each customer to one unpaid cart. It also protects a quantity edit with the cart’s identity, revision and current state.
+This example uses a partial unique index to limit each customer to one unpaid cart. It also protects a quantity edit with the cart’s identity, revision and current state. In a [generated API project](../README.md#create-an-api), save it as `cart.mamba` and run `./node_modules/.bin/mamba --strict cart.mamba`.
 
 ```mamba
 grab {application, Model} from '@codecomeup/wardell'
@@ -55,6 +55,8 @@ Memory operations execute synchronously. You can use `waitForIt` on their result
 | `Cart.revise first, addOne, guard: open` | Apply a synchronous edit to a fresh copy if the identity, revision and guard still match. |
 
 The selector for upsert or findOrCreate must be nonempty. Keep the key fields in the selector and the changes in the second argument. An exact ID or a complete unique key can identify a candidate directly. A partial index only applies when the query includes its predicate. Other queries scan the collection. Ordering happens in memory. Nonunique index declarations are metadata for later adapters.
+
+Try [building a customer’s pickup list](queries.md) to see when a query reads the store. Then [edit a cart from two tabs](writes.md) to see which updates advance its revision.
 
 ## What a write guarantees
 

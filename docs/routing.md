@@ -4,6 +4,8 @@ A customer asks for an item by ID. The router decides which code runs. Middlewar
 
 ## Follow a request
 
+Save this as `menu.mamba` in a [generated API project](../README.md#create-an-api). Run `./node_modules/.bin/mamba --strict menu.mamba` and use the printed address for the requests below. Press Ctrl+C when you finish.
+
 ```mamba
 grab {application, router, problem} from '@codecomeup/wardell'
 
@@ -41,7 +43,7 @@ Use literal path segments or named parameters. Each parameter name must be uniqu
 - `api.group '/shops', verify, (shops) ->` applies verification to the group. Use this form for group middleware on an application.
 - `api.get '/cart', checkStock, show` runs a step for one endpoint.
 
-Middleware receives `(req, res, next)`. Call `next()` to continue, or send a response to stop. A controller receives one context and returns the response.
+Middleware receives `(req, res, next)`. Call `next()` to continue, or send a response to stop. A controller receives one context and returns the response. [Run a counter check](middleware.md) to see how an early response, a validation failure and a successful ticket travel through the same route.
 
 `api.authenticated ->` uses [Wardell’s bearer guard](auth.md) when configured. It verifies the token and loads the current account before calling the controller. Without bearer configuration, earlier trusted middleware must set `req.user`. Both paths return HTTP 401 for an absent identity. Set `unauthorized` on the bearer descriptor or on a middleware-only application to customize the message.
 

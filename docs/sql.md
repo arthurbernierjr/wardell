@@ -40,7 +40,7 @@ Each application has its own pool. Startup takes a transaction-scoped lock while
 
 ## Use a blueprint directly
 
-Save this as `reading.mamba` inside an installed project. Run `mamba reading.mamba` twice with a local MambaScript executable. The second run should show the same ID and title.
+Save this as `reading.mamba` inside an installed project. Run `./node_modules/.bin/mamba --strict reading.mamba` twice with a local MambaScript executable. The second run should show the same ID and title.
 
 ```mamba
 grab {application, Model} from '@codecomeup/wardell'

@@ -10,12 +10,16 @@ trigger = get '#find'
 search = ->
   words = query.value.trim().toLowerCase().split /\s+/
   matches = []
-  forEvery [href,title,body] in window.wardellIndex
+  forEvery [href,title,body,examples] in window.wardellIndex
     heading = title.toLowerCase()
     text = heading + ' ' + body.toLowerCase()
-    if words.every (word) -> text.includes word
-      score = if words.every((word) -> heading.includes word) then 0 otherwise 1
-      matches.push {href,title,score}
+    code = (examples or '').toLowerCase()
+    score = consider
+      when words.every((word) -> heading.includes word) then 0
+      when words.every((word) -> text.includes word) then 1
+      when words.every((word) -> text.includes(word) or code.includes(word)) then 2
+      otherwise 3
+    matches.push {href,title,score} if score < 3
   matches.sort (left,right) -> left.score - right.score
   results.replaceChildren()
   forEvery item in matches.slice 0,15

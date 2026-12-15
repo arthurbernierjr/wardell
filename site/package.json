@@ -4,8 +4,9 @@
   "private": true,
   "scripts": {
     "build": "mamba --strict build.mamba",
-    "start": "npm run build && mamba --strict serve.mamba",
-    "test": "npm run build && mamba --strict check.mamba"
+    "start": "mamba --strict serve.mamba",
+    "test": "npm run build && mamba --strict check.mamba",
+    "prebuild": "npm ci --include=dev --no-audit --no-fund"
   },
   "devDependencies": {
     "marked": "15.0.12",

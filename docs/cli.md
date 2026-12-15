@@ -33,6 +33,9 @@ POST    /api/notes  no auth group
 The root tells you where the list lives. Open the printed address and visit `/api/notes`. With database settings unset, the server creates a memory store and inserts one note, “Write my first Wardell route”. Copy the address into a second terminal. In this example, `origin` holds that address without a trailing slash.
 
 ```sh
+{ printf 'Paste the server address and press Enter: '
+read -r origin
+origin=${origin%/}; }
 curl -i -X POST "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
 curl "$origin/api/notes"
 ```
@@ -44,7 +47,7 @@ The first request returns HTTP 201 and the note's ID and title. The second lists
 3. [The model](../starter/models/Note.mamba) declares a unique title. Two requests cannot create two notes with the same title.
 4. [The tests](../starter/tests/notes.spec.mamba) check what was saved by reading the list again.
 
-Try changing the seed title and saving the file during `npm run dev`. The development process restarts when a loaded module changes. Visit the newly printed address. A new memory store contains the edited title but loses the note you just posted. Update the test expectation to match your change.
+Try changing the seed title and saving the file during `npm run dev`. The development process restarts when a loaded module changes. Visit the newly printed address. A new memory store contains the edited title but loses the note you just posted. Restore the seed title before running `npm test`. To keep a different title, change both the expected list and the duplicate request in `tests/notes.spec.mamba`. Keep the expected list in alphabetical order.
 
 ## Choose a command
 

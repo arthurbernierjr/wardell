@@ -13,6 +13,10 @@ Cookout stores a single record in a Wardell model called `Edge`. The kind tells 
 
 The database key includes all three fields. A second tap on Follow can reuse the first record. A follow from Bob to Ann is a different record. An accepted friendship works differently. Cookout orders the two IDs before storing them so either direction identifies the same friendship.
 
+## Predict the result
+
+Ann follows Bob. Bob blocks Ann, then lifts the block. Will Ann appear in his followers again? Sketch the records you expect after each action. Follow this trace on paper. The notes starter has no social accounts or follow routes.
+
 ## Trace the request
 
 1. Register two accounts. Use Ann’s bearer token on `POST /users/follow/bob`. The guard loads Ann’s current account. A username in the request body cannot choose a different sender.
@@ -23,5 +27,15 @@ The database key includes all three fields. A second tap on Follow can reuse the
 ## Where the guarantee ends
 
 This example uses a separate in-memory database per application. Each change to the graph finishes synchronously before the next request can touch it. Restart the server and the graph disappears. Switching to a database driver also changes the concurrency problem. If a block can arrive between the permission check and a new follow, those writes need a shared consistency rule.
+
+## Check the model in code
+
+In the [Wardell repository](https://github.com/arthurbernierjr/wardell/blob/release/tests/cookout/native.mamba), find the request to follow Bob. Compare the source and target in the next assertion with your sketch. Reversing those IDs would say Bob followed Ann.
+
+Running the integration suite also requires the Mamba Cookout checkout with its test dependencies installed. From the Wardell repository root, set `COOKOUT_DIR` to that checkout and `WARDELL_ARCHIVE` and `MAMBA_ARCHIVE` to the absolute paths of the matching package tarballs. Follow the [fixture setup](release.md), then run this command.
+
+```sh
+npm run test:cookout
+```
 
 The native Cookout test runs the original specifications with a new setup fixture. The application uses Wardell controllers and models, Cookout’s MambaView pages and an in-memory mailer. The older [host compatibility check](release.md) still exercises the original Express application for comparison.

@@ -20,7 +20,7 @@ The compatibility run builds each numbered project from 01 through 99. It checks
 ## Three deeper checks
 
 - [Todo](todo.md) keeps Kofu’s actions and MongoDB repository. Change a task, restart the host and check whose browser can still see it.
-- [Goat Cafe](acceptance.md) runs Wardell controllers and models against memory, SQLite, MongoDB and PostgreSQL. Pay for three cupcakes at 95 cents each. A later menu change must leave the receipt at $2.85.
+- [Goat Cafe](acceptance.md) runs Wardell controllers and models against memory, SQLite, MongoDB and PostgreSQL. In the open cart, three cupcakes at 95 cents each total $2.85. A separate test pays for five burgers. When the menu price changes, that receipt must still show $29.75. Try writing the same price-change test for the cupcakes.
 - [Mamba Cookout](cookout.md) tests both paths. One run mounts the existing application. Another moves the social graph into a Wardell app. Following a person should update two lists without creating two relationships.
 
 ## Pick a test before you migrate

@@ -4,7 +4,7 @@ Open the [full-stack starter](../starter/kofu) and use View Page Source before t
 
 ## Try it locally
 
-Follow the [archive installation steps](../README.md#add-a-kofu-page) for `wardell new field-notes --kofu`. Run commands from the generated folder. The full-stack starter combines these files with the same controller, model, seed, routes and API tests as the API starter.
+Follow the [full-stack installation steps](../README.md#add-a-kofu-page) for `wardell new field-notes --kofu`. Run commands from the generated folder. The full-stack starter combines these files with the same controller, model, seed, routes and API tests as the API starter.
 
 ```text
 field-notes/
@@ -58,7 +58,7 @@ Keep model imports, secrets and database connections in Wardell. Data returned t
 
 ## Make a change
 
-Run `npm run dev`. Edit “Field notes” in `app/Home.mamba`, save and refresh after the listening message. Edit the first note in `database/seed.mamba` and try again with all database settings unset. A successful rebuild restarts the server, so an in-memory store starts over. A syntax error in the Kofu page leaves the previous worker available. A startup error after compilation can still leave the app offline until corrected.
+Run `npm run dev`. Edit “Field notes” in `app/Home.mamba`, save and refresh after the listening message. Edit the first note in `database/seed.mamba` and try again with all database settings unset. A successful rebuild restarts the server, so an in-memory store starts over. Restore the original seed before running the tests. Two checks depend on that exact title. One looks for it in the list and the other tries to add it again. A syntax error in the Kofu page leaves the previous worker available. A startup error after compilation can still leave the app offline until corrected.
 
 Wardell detects the two entries `main.mamba` and `client.mamba` together. It watches root source files and existing app, shared, routes, models, controllers and database directories. Restart development after adding a new top-level directory. The watcher does a full rebuild and restart. It supplies a local origin and temporary session key if omitted. For a persistent store use one of [SQLITE_FILE or POSTGRES_URI](sql.md) or a dedicated MONGO_URI and run `npm run seed` explicitly.
 

@@ -17,9 +17,12 @@ npm test
 npm run dev
 ```
 
-Open the printed address and visit `/api/notes`. Expect a list with one note titled **Write my first Wardell route**. In another terminal, set `origin` to that address without a trailing slash. Send this request twice.
+Open the printed address and visit `/api/notes`. Expect a list with one note titled **Write my first Wardell route**. In another terminal, set `origin` to that address without a trailing slash. Run these commands in a POSIX shell. Paste the address at the prompt, then run the last line a second time.
 
 ```sh
+{ printf 'Paste the server address and press Enter: '
+read -r origin
+origin=${origin%/}; }
 curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
 ```
 

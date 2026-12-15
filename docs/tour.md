@@ -4,7 +4,7 @@ Start with the [API starter](../README.md#create-an-api) or the [Kofu starter](.
 
 ## Learn in a generated project
 
-If you already created the [notes API](../README.md#create-an-api), try these three independent tests in its `tests` folder. Each starts with a complete example, then asks you to change one condition and predict the result. Run `npm test` after each change.
+If you already created the [notes API](../README.md#create-an-api), open a question below. Create the file in the Test column inside `my-notes/tests` and copy the example from that page. Run `npm test` from `my-notes`. Predict what will happen when you change one condition, then run the tests again. You can try the questions in any order.
 
 | Question | Test | What to watch |
 | --- | --- | --- |
@@ -16,9 +16,11 @@ The rest of this tour uses the Wardell repository for access to the cafe and fra
 
 ## Try the server
 
-Use Node 22.15 or later. From a checkout, run these commands.
+Use Node 22.15 or later. Open a terminal outside `my-notes`. If you already have the Wardell source, enter its root directory and start at `npm ci`.
 
 ```sh
+git clone --branch release https://github.com/arthurbernierjr/wardell.git
+cd wardell
 npm ci
 npm start
 ```

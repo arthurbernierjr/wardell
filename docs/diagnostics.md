@@ -9,6 +9,9 @@ Open the Network panel in your browser, submit one note and select the request t
 Use a fresh copy of the [notes project](../starter/README.md). The initial list contains one title. In a second terminal, set `origin` to the address printed by the running app. Keep the same server running for all three requests.
 
 ```sh
+{ printf 'Paste the server address and press Enter: '
+  read -r origin
+  origin=${origin%/}; }
 curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"  Learn Wardell  "}'
 curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
 curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"   "}'

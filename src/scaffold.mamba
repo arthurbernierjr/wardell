@@ -15,11 +15,11 @@ project = (name, fullstack) ->
     test: 'wardell test'
   dependencies =
     '@codecomeup/wardell': manifest.version
-    mambascript: '^2.0.3'
+    mambascript: '^2.0.4'
   if fullstack
     scripts.build = 'wardell build'
     scripts.pretest = 'wardell build'
-    dependencies['@codecomeup/kofu'] = '2.0.3'
+    dependencies['@codecomeup/kofu'] = '2.0.4'
     dependencies.express = manifest.dependencies.express
   {name, version: manifest.version, private: yes, engines: manifest.engines, scripts, dependencies}
 

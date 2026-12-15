@@ -1,12 +1,12 @@
-# Check the Wardell 2.0.3 package
+# Check the Wardell 2.0.4 package
 
 Run this from a clean Wardell checkout on a development machine. Use Node 22.15 or newer and npm. This workflow builds a local archive. It never changes a registry tag, uploads a package or deploys a server.
 
 ## Prepare the inputs
 
 1. Run `npm ci` and `npm audit`. Inspect any new dependency or lockfile change. Run `npm run build` if you want to try the [guided tour](tour.md) before the full verification.
-2. Follow the [Goat Cafe setup](acceptance.md) for GOAT_CAFE_DIR, KOFU_PACKAGES, MAMBA_ARCHIVE, WARDELL_PG_BIN, WARDELL_MONGOD and the Playwright Chromium browser. Use an ordinary user for PostgreSQL. Set KOFU_ARCHIVE to the Kofu 2.0.3 tarball in that workspace. MAMBA_ARCHIVE must contain MambaScript 2.0.3.
-3. Set `COOKOUT_DIR` to the Mamba Cookout checkout with its test dependencies installed. Confirm that Kofu’s full Todo fixture and the create-kofu-app 2.0.3 archive are present.
+2. Follow the [Goat Cafe setup](acceptance.md) for GOAT_CAFE_DIR, KOFU_PACKAGES, MAMBA_ARCHIVE, WARDELL_PG_BIN, WARDELL_MONGOD and the Playwright Chromium browser. Use an ordinary user for PostgreSQL. Set KOFU_ARCHIVE to the Kofu 2.0.4 tarball in that workspace. MAMBA_ARCHIVE must contain MambaScript 2.0.4.
+3. Set `COOKOUT_DIR` to the Mamba Cookout checkout with its test dependencies installed. Confirm that Kofu’s full Todo fixture and the create-kofu-app 2.0.4 archive are present.
 4. Cache the dependencies of both starters, including the esbuild platform binary and the optional database drivers. The consumer tests install offline with lifecycle scripts disabled. If npm reports ENOTCACHED, fill the cache using a disposable project and the [archive installation instructions](../README.md), then repeat the check.
 
 ## Measure runtime coverage

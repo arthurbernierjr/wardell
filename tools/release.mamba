@@ -14,8 +14,8 @@ forEvery key in ['GOAT_CAFE_DIR', 'COOKOUT_DIR', 'KOFU_PACKAGES', 'KOFU_ARCHIVE'
   panic make Error "Set #{key} for the full release run. See docs/release.md." unless env[key]
   env[key] = fs.realpathSync resolve(env[key])
 server = join env.KOFU_PACKAGES, 'server/package.json'
-assert.equal JSON.parse(fs.readFileSync(server, 'utf8')).version, '2.0.3', 'Kofu workspace version mismatch'
-assert.equal env.KOFU_ARCHIVE, fs.realpathSync(join(env.KOFU_PACKAGES, 'dist/registry/codecomeup-kofu-2.0.3.tgz'))
+assert.equal JSON.parse(fs.readFileSync(server, 'utf8')).version, '2.0.4', 'Kofu workspace version mismatch'
+assert.equal env.KOFU_ARCHIVE, fs.realpathSync(join(env.KOFU_PACKAGES, 'dist/registry/codecomeup-kofu-2.0.4.tgz'))
 # Hash the exact tarball before installation and check it again after acceptance.
 digest = (path) -> 'sha512-' + createHash('sha512').update(fs.readFileSync(path)).digest('base64')
 
@@ -25,7 +25,7 @@ checkArchive = (file, name) ->
   raw = execFileSync 'tar', ['-xOzf', file, 'package/package.json'], encoding: 'utf8'
   manifest = JSON.parse raw
   assert.equal manifest.name, name
-  assert.equal manifest.version, '2.0.3'
+  assert.equal manifest.version, '2.0.4'
   {name, version: manifest.version, integrity: digest(file)}
 inputs = [checkArchive(env.KOFU_ARCHIVE, '@codecomeup/kofu'), checkArchive(env.MAMBA_ARCHIVE, 'mambascript')]
 

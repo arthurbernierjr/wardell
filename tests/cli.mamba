@@ -69,12 +69,12 @@ test 'metadata and invalid arguments do not load the application', (t) ->
 test 'a mismatched workspace stops verification before packaging', (t) ->
   cwd = sandbox t
   fs.mkdirSync join(cwd, 'server')
-  fs.writeFileSync join(cwd, 'server/package.json'), '{"version":"2.0.4"}'
-  forEvery version in ['2.0.3', '2.0.4']
+  fs.writeFileSync join(cwd, 'server/package.json'), '{"version":"2.0.5"}'
+  forEvery version in ['2.0.4', '2.0.5']
     fs.writeFileSync join(cwd, version + '.tgz'), ''
   env = Object.assign {}, settings
   env[key] = cwd forEvery key in ['GOAT_CAFE_DIR', 'COOKOUT_DIR', 'KOFU_PACKAGES', 'WARDELL_PG_BIN', 'WARDELL_MONGOD']
-  env.KOFU_ARCHIVE = env.MAMBA_ARCHIVE = join cwd, '2.0.3.tgz'
+  env.KOFU_ARCHIVE = env.MAMBA_ARCHIVE = join cwd, '2.0.4.tgz'
   command = join root, 'node_modules/.bin/mamba'
   result = spawnSync command, ['--strict', join(root, 'tools/release.mamba')], {cwd, env, encoding: 'utf8', timeout: 10000}
   assert.equal result.status, 1
@@ -98,7 +98,7 @@ test 'new never replaces an existing path or embeds the checkout', (t) ->
   generated = JSON.parse fs.readFileSync(join(project, 'package.json'), 'utf8')
   assert.equal generated.private, yes
   assert.equal generated.version, manifest.version
-  assert.deepEqual generated.dependencies, {'@codecomeup/wardell': manifest.version, mambascript: '^2.0.3'}
+  assert.deepEqual generated.dependencies, {'@codecomeup/wardell': manifest.version, mambascript: '^2.0.4'}
 
 # Compilation must inspect a directory without evaluating code or following links.
 test 'check catches every failing file and never executes top-level code', (t) ->
@@ -216,8 +216,8 @@ test 'new --kofu emits a portable project and only requires builds at startup', 
   fs.mkdirSync scope, recursive: yes
   fs.symlinkSync root, join(scope, 'wardell'), 'dir'
   generated = JSON.parse fs.readFileSync(join(project, 'package.json'), 'utf8')
-  assert.equal generated.dependencies['@codecomeup/kofu'], '2.0.3'
-  assert.equal generated.dependencies.mambascript, '^2.0.3'
+  assert.equal generated.dependencies['@codecomeup/kofu'], '2.0.4'
+  assert.equal generated.dependencies.mambascript, '^2.0.4'
   assert.equal generated.scripts.build, 'wardell build'
   assert.match invoke(project, ['check']), /Checked/
   assert.equal JSON.parse(invoke(project, ['routes', '--json'])).length, 2

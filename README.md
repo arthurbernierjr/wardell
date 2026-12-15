@@ -1,4 +1,4 @@
-# Wardell 2.0.3
+# Wardell 2.0.4
 
 Build a JSON API in MambaScript, then serve a Kofu page from the same application if you need a browser UI. Wardell combines Express 5 routing, model blueprints, input validation and a test client. It’s maintained by Code Come Up by Big Poppa Code.
 
@@ -9,7 +9,7 @@ Build a JSON API in MambaScript, then serve a Kofu page from the same applicatio
 Start in the directory where you keep your projects. Leave database settings unset for the first run so you can experiment in memory.
 
 ```sh
-npx --yes @codecomeup/wardell@2.0.3 new my-notes
+npx --yes @codecomeup/wardell@2.0.4 new my-notes
 cd my-notes
 npm install
 npm run check
@@ -55,7 +55,7 @@ Stop the API and return to the parent directory. Create a second project with a 
 
 ```sh
 unset SQLITE_FILE POSTGRES_URI MONGO_URI
-npx --yes @codecomeup/wardell@2.0.3 new field-notes --kofu
+npx --yes @codecomeup/wardell@2.0.4 new field-notes --kofu
 cd field-notes
 npm install
 npm run check

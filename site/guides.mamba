@@ -34,7 +34,7 @@ sections = [
     ['diagnostics', 'Troubleshooting', 'docs/diagnostics.md', 'Why did the second save fail?', 'Submit', 'Send the same title', 'Compare', 'The title is taken', '409 Conflict', 'Keep the first note']
     ['release', 'Package checks', 'docs/release.md', 'What exactly did we test?', 'Pack', 'Inspect the file list', 'Install', 'Start outside the checkout', 'Verify', 'Compare archive digests']
     ['reference', 'API reference', 'docs/reference.md', 'Which API owns each step?', 'application()', 'Create an isolated app', 'app.get', 'Register a handler', 'app.start()', 'Bind the listener']
-    ['releases', 'Releases', 'docs/releases.md', 'How do I check a new version?', 'CLI version', 'Look for 2.0.3', 'Run the tests', 'Try a rejected save', 'Restart', 'Read saved data']
+    ['releases', 'Releases', 'docs/releases.md', 'How do I check a new version?', 'CLI version', 'Look for 2.0.4', 'Run the tests', 'Try a rejected save', 'Restart', 'Read saved data']
   ]]
 ]
 # Give readers a reason to follow each diagram before introducing the API.

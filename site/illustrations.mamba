@@ -24,7 +24,7 @@ scenes =
   todo: ['line', 'The completed task is read back after the host restarts', ['note', 'Add Read', 'Revision 1'], ['check', 'Mark done', 'Revision 2'], ['store', 'After restart', 'Still done']]
   applications: ['line', 'A task write crosses three boundaries', ['route', 'Wardell', 'Accept HTTP'], ['person', 'Kofu action', 'Find viewer'], ['store', 'Repository', 'Write task']]
   diagnostics: ['line', 'The second title already exists', ['note', 'Learn Wardell', 'Send again'], ['store', 'Unique title', 'Already saved'], ['stop', '409 Conflict', 'No new note']]
-  releases: ['line', 'Three checkpoints before switching versions', ['terminal', 'Check CLI', '2.0.3'], ['check', 'Test', 'Reject repeats'], ['store', 'Restart', 'Check data']]
+  releases: ['line', 'Three checkpoints before switching versions', ['terminal', 'Check CLI', '2.0.4'], ['check', 'Test', 'Reject repeats'], ['store', 'Restart', 'Check data']]
   release: ['bridge', 'Verify one archive before and after consumer tests', ['box', 'Pack', 'Hash archive'], ['terminal', 'Install', 'Clean folder'], ['check', 'Compare', 'Same SHA-512']]
   reference: ['line', 'Declare a handler before opening the listener', ['box', 'application()', 'Create host'], ['route', 'app.get', 'Bind handler'], ['terminal', 'app.start()', 'Listen']]
 

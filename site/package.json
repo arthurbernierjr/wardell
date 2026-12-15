@@ -1,6 +1,6 @@
 {
   "name": "wardell-guide",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "private": true,
   "scripts": {
     "build": "mamba --strict build.mamba",
@@ -12,7 +12,7 @@
     "playwright": "1.65.2"
   },
   "dependencies": {
-    "@codecomeup/wardell": "2.0.3",
-    "mambascript": "2.0.3"
+    "@codecomeup/wardell": "2.0.4",
+    "mambascript": "2.0.4"
   }
 }

@@ -1,0 +1,148 @@
+# Run real consumer workflows through the packed Wardell host without
+# changing either checkout. Each project gets a new listener and browser page.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {execFileSync} from 'node:child_process'
+grab {createRequire} from 'node:module'
+grab {randomBytes} from 'node:crypto'
+grab dependencies from './cookout/dependencies'
+
+packages = resolve process.env.KOFU_PACKAGES
+source = join packages, 'examples/projects'
+{chromium} = require join(packages, 'server/node_modules/playwright')
+{launch, stop, freePort} = require join(packages, 'server/tests/runtime.mamba')
+archives = ['WARDELL_ARCHIVE', 'MAMBA_ARCHIVE', 'KOFU_ARCHIVE'].map (key) -> resolve process.env[key]
+generator = join packages, 'dist/registry/codecomeup-create-kofu-app-2.0.2.tgz'
+
+# Keep test services isolated from any database or credentials in the shell.
+run = (cwd, command, args) ->
+  env = {PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: 'test'}
+  execFileSync command, args, {cwd, env, stdio: 'inherit', timeout: 150000}
+
+# Use Cookout's controllers, views, store, fixtures and assertions unchanged.
+# Only the factory changes. Its caller still receives an Express handler.
+cookout = (base) ->
+  root = resolve process.env.COOKOUT_DIR
+  assert.equal require(join(root, 'package.json')).name, 'mamba-cookout'
+  cwd = join base, 'kitchen'
+  fs.mkdirSync cwd
+  forEvery name in ['package.json', 'config.mamba', 'controllers', 'lib', 'models', 'public', 'views', 'tdd', 'server.mamba']
+    fs.cpSync join(root, name), join(cwd, name), recursive: yes
+  fs.copyFileSync join(root, 'app.mamba'), join(cwd, 'original.mamba')
+  dependencies root, cwd
+  fs.writeFileSync join(cwd, 'app.mamba'), """
+    grab kitchen from './original'
+    grab {application} from '@codecomeup/wardell'
+    # Adapt only the listener. The original kitchen still owns the routes in this check.
+    createApp = (options) ->
+      host = application json: no
+      host.mount kitchen.createApp(options)
+      host.handler
+    share {createApp}
+    """
+  fs.writeFileSync join(cwd, 'tdd/host.spec.mamba'), """
+    grab {api} from './helpers/api'
+    # The framework's health endpoint proves which host accepted the request.
+    test 'Wardell owns the listener', ->
+      res = waitForIt api().get('/_wardell/live')
+      expect(res.body.live).toBe yes
+      return
+    """
+  run cwd, 'node_modules/.bin/jest', ['--runInBand', '--no-cache']
+
+# Overlay only the selected project's sources. The template, dependencies
+# and output stay in a disposable directory outside the developer checkout.
+prepare = (base, id) ->
+  root = join base, 'project'
+  forEvery entry in ['app', 'api', 'shared', 'database', 'main.mamba', 'client.mamba', 'dist']
+    fs.rmSync join(root, entry), {recursive: yes, force: yes}
+  fs.cpSync join(base, 'basic'), root, recursive: yes
+  if id isnt '02'
+    fs.cpSync join(source, 'common'), join(root, 'app'), recursive: yes
+  forEvery name in ['app', 'api', 'shared', 'database', 'main.mamba', 'client.mamba']
+    file = join source, id, name
+    if fs.existsSync file
+      fs.cpSync file, join(root, name), recursive: yes
+  main = join root, 'main.mamba'
+  original = fs.readFileSync main, 'utf8'
+  assert.match original, /listen app, port\s*$/
+  # Keep the original app, including Kofu sessions, actions and any streams.
+  # Delegate parsing so Kofu can check the origin and enforce its 8 KiB limit.
+  host = """
+    grab {application} from '@codecomeup/wardell'
+    host = application {port, json: no}
+    host.mount app
+    host.start()
+    process.once 'SIGTERM', -> host.stop()
+    """
+  fs.writeFileSync main, original.replace(/listen app, port\s*$/, host)
+  root
+
+# Fail on a missing host, wrong response headers or unhandled browser error
+# even when the project's own interaction checks pass.
+visit = (browser, root, id) ->
+  port = waitForIt freePort()
+  origin = "http://127.0.0.1:#{port}"
+  env = {PORT: String(port), KOFU_ORIGIN: origin, KOFU_SESSION_KEY: randomBytes(32).toString('hex')}
+  child = waitForIt launch join(root, 'dist'), env
+  attempt
+    probe = waitForIt fetch origin + '/_wardell/ready'
+    assert.equal probe.status, 200
+    assert.equal (waitForIt probe.json()).ready, yes
+    page = waitForIt browser.newPage()
+    page.setDefaultTimeout 5000
+    errors = []
+    page.on 'pageerror', (error) -> errors.push error.message
+    response = waitForIt page.goto origin
+    assert.equal response.status(), 200
+    headers = response.headers()
+    assert.match headers['content-security-policy'], /script-src 'self'/
+    assert.equal headers['x-content-type-options'], 'nosniff'
+    assert.match headers['cache-control'], /no-store/
+    {check} = require join(source, id, 'acceptance.mamba')
+    waitForIt check page
+    assert.deepEqual errors, []
+  regardless
+    waitForIt page?.close()
+    waitForIt stop child
+
+# Install one verified dependency set. Rebuild the entire browser and server
+# entry graph for every example. Fail on duplicates or absent project IDs.
+verify = ->
+  base = fs.mkdtempSync join(tmpdir(), 'wardell-host-')
+  attempt
+    fs.writeFileSync join(base, 'package.json'), '{"private":true}'
+    flags = ['install', '--offline', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund']
+    run base, 'npm', flags.concat(archives, generator)
+    cookout base
+    run base, 'node_modules/.bin/create-kofu-app', ['basic', '--template', 'basic']
+    root = join base, 'project'
+    fs.mkdirSync root
+    fs.renameSync join(base, 'node_modules'), join(root, 'node_modules')
+    local = createRequire join(root, 'package.json')
+    {buildApp} = local '@codecomeup/kofu/server/build'
+    catalog = require join(source, 'catalog.json')
+    assert.deepEqual _.pluck(catalog, 0).sort(), (String(n).padStart(2, '0') forEvery n in [1..99])
+    browser = waitForIt chromium.launch()
+    failures = []
+    forEvery [id, name] in catalog
+      attempt
+        prepare base, id
+        waitForIt buildApp {root, outdir: join(root, 'dist')}
+        waitForIt visit browser, root, id
+        present "PASS #{id} #{name}"
+      onFail issue
+        failures.push id
+        complain "Failed #{id} #{name}", issue
+        break if failures.length is 3
+    assert.deepEqual failures, []
+    present 'PASS Cookout and all 99 Kofu workflows through Wardell'
+  regardless
+    waitForIt browser?.close()
+    fs.rmSync base, {recursive: yes, force: yes}
+
+verify().catch (error) ->
+  complain error
+  process.exitCode = 1

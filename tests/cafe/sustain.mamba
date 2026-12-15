@@ -1,0 +1,88 @@
+# Run after the comparable batches. A client owns one cart so a stale write
+# cannot be masked by another worker. Histograms have fixed memory cost.
+grab assert from 'node:assert/strict'
+grab {performance, createHistogram, monitorEventLoopDelay} from 'node:perf_hooks'
+grab {channel} from 'node:diagnostics_channel'
+
+# Node's histograms take positive integer nanoseconds. Report milliseconds.
+record = (histogram, ms) -> histogram.record Math.max(1, Math.round(ms * 1000000))
+# Display latency in milliseconds with consistent precision across stores.
+ms = (value) -> (value / 1000000).toFixed 2
+# Convert resident bytes to binary MiB before printing the peak.
+mib = (value) -> (value / 1048576).toFixed 1
+
+# Interleave four reads with one edit per customer. Record driver timings
+# separately from the entire request and verify every response before counting.
+sustain = (origin, prepare) ->
+  seconds = Number(process.env.WARDELL_LOAD_SECONDS orElse 30)
+  unless Number.isInteger(seconds) and 1 <= seconds <= 120
+    panic make Error 'WARDELL_LOAD_SECONDS must be between 1 and 120'
+  clients = []
+  forEvery i in [0...6]
+    clients.push waitForIt prepare origin
+  reads = createHistogram()
+  edits = createHistogram()
+  selects = createHistogram()
+  commits = createHistogram()
+  samples = channel 'wardell.sql.duration'
+  # Collect measurements for one completed operation.
+  observe = (sample) ->
+    histogram = if sample.read then selects otherwise commits
+    record histogram, sample.ms
+  lag = monitorEventLoopDelay resolution: 10
+  initial = process.memoryUsage()
+  peak = initial.rss
+  # Keep the high-water RSS value across the whole run.
+  sample = -> peak = Math.max peak, process.memoryUsage.rss()
+  # Repeat the customer journey on a single client until the load window ends.
+  worker = (client) ->
+    {headers, itemId} = client
+    count = 0
+    qty = 1
+    while performance.now() < untilTime
+      start = performance.now()
+      edit = count % 5 is 4
+      if edit
+        qty = if qty is 1 then 2 otherwise 1
+        options =
+          method: 'PUT'
+          headers: Object.assign {}, headers, {'content-type': 'application/json'}
+          body: JSON.stringify {itemId, newQty: qty}
+        response = waitForIt fetch origin + '/api/orders/cart/qty', options
+      otherwise
+        response = waitForIt fetch origin + '/api/items', {headers}
+      assert.equal response.status, 200
+      data = waitForIt response.json()
+      if edit
+        assert.equal data.totalQty, qty
+        assert.equal data.orderTotal, qty * 5.95
+        record edits, performance.now() - start
+      otherwise
+        assert.equal data.length, 22
+        assert.equal data[0].name, 'Hamburger'
+        record reads, performance.now() - start
+      count += 1
+    return
+  timer = setInterval sample, 250
+  samples.subscribe observe
+  lag.enable()
+  attempt
+    startTime = performance.now()
+    untilTime = startTime + seconds * 1000
+    waitForIt Promise.all clients.map worker
+    elapsed = performance.now() - startTime
+    sample()
+    finalMemory = process.memoryUsage()
+    total = reads.count + edits.count
+    assert.ok reads.count and edits.count
+    present "Mixed #{seconds}s · #{reads.count} reads + #{edits.count} edits · #{Math.round(total * 1000 / elapsed)} req/s · HTTP p95 read #{ms(reads.percentile 95)} ms edit #{ms(edits.percentile 95)} ms"
+    present "Loop p99 #{ms(lag.percentile 99)} ms max #{ms(lag.max)} ms · RSS start/peak/end #{mib(initial.rss)}/#{mib(peak)}/#{mib(finalMemory.rss)} MiB · heap start/end #{mib(initial.heapUsed)}/#{mib(finalMemory.heapUsed)} MiB"
+    if commits.count
+      assert.equal commits.count, edits.count
+      present "SQL driver p50/p95 · reads #{ms(selects.percentile 50)}/#{ms(selects.percentile 95)} ms · writes #{ms(commits.percentile 50)}/#{ms(commits.percentile 95)} ms"
+  regardless
+    lag.disable()
+    clearInterval timer
+    samples.unsubscribe observe
+
+share {sustain}

@@ -1,0 +1,174 @@
+# Each application owns its listener. Importing the library never opens a socket
+# or registers process signals. An ephemeral port lets tests run side by side.
+grab {createServer} from 'node:http'
+grab {once} from 'node:events'
+
+# Keep test-only binding separate from the public start signature. A client
+# may own one idle app, never borrow a listener opened by another caller.
+testBindings = make WeakMap()
+# Borrow an ephemeral listener for client app, independent of configured deployment ports.
+openForTest = (app) ->
+  open = testBindings.get app?.start
+  panic make TypeError 'Pass a Wardell application to client' unless open
+  open()
+
+# lifecycle http, options -> start, stop and status closures for one Express application.
+lifecycle = (http, options, connection, run, prepare) ->
+  host = options.host orElse '127.0.0.1'
+  port = options.port orElse 0
+  grace = options.shutdownMs orElse 5000
+  panic make TypeError 'Expected a nonempty host' unless typeof host is 'string' and host.trim()
+  unless Number.isInteger(port) and 0 <= port <= 65535
+    panic make RangeError 'port must be an integer between 0 and 65535'
+  unless Number.isInteger(grace) and 1 <= grace <= 60000
+    panic make RangeError 'shutdownMs must be between 1 and 60000'
+
+  state = 'idle'
+  listener = nothing
+  starting = nothing
+  closing = nothing
+  routine = nothing
+  onBoot = no
+  seeded = no
+  seeding = nothing
+
+  # A script may connect before seeding without opening an HTTP listener.
+  connect = ->
+    return Promise.reject make Error 'Wardell is stopping' if state is 'stopping'
+    if connection then connection.connect() otherwise Promise.resolve()
+
+  # Register a single setup routine before the first start. An explicit seed
+  # remains available to database setup scripts without binding a listener.
+  seed = (work, settings = {}) ->
+    panic make Error 'Register one seed before startup' if routine or state isnt 'idle' or starting
+    panic make TypeError 'Expected a seed function' unless typeof work is 'function'
+    unless settings and Object.getPrototypeOf(settings) is Object.prototype
+      panic make TypeError 'Expected seed options'
+    forEvery name in Object.keys settings
+      unless name is 'onBoot' and typeof settings[name] is 'boolean'
+        panic make TypeError 'Expected a boolean onBoot setting'
+    routine = work
+    onBoot = settings.onBoot orElse no
+    return
+
+  # The same application binding is used by controllers and by the seed.
+  # A failed routine remains retryable. Success survives a listener restart.
+  populate = ->
+    result = waitForIt run routine
+    seeded = yes
+    result
+
+  # Share overlapping explicit calls. The caller may repeat a finished seed
+  # intentionally, but cannot launch one against a live HTTP listener.
+  offline = ->
+    attempt
+      waitForIt connect()
+      result = waitForIt populate()
+    onFail issue
+      waitForIt connection.close() if connection
+      panic issue
+    regardless
+      state = 'idle'
+    result
+  # Run the registered seeder explicitly, for example during a CLI seed operation.
+  runSeed = ->
+    return seeding if state is 'seeding'
+    return Promise.reject make Error 'Register a seed first' unless routine
+    return Promise.reject make Error 'Seed before starting the listener' unless state is 'idle'
+    state = 'seeding'
+    seeding = offline()
+    seeding
+
+  # bind resolves only after the OS assigns an address. A failed bind can be retried.
+  bind = (address) ->
+    server = createServer http
+    # A socket busy when close() begins can go idle after that first sweep.
+    # Reap those sockets as responses finish instead of waiting for keep-alive.
+    onRequest = (req, res) ->
+      # Recheck idle sockets after a response finishes during shutdown.
+      afterResponse = ->
+        setImmediate (-> server.closeIdleConnections()) if state is 'stopping'
+      res.once 'finish', afterResponse
+    server.prependListener 'request', onRequest
+    server.headersTimeout = 10000
+    server.requestTimeout = 30000
+    attempt
+      prepare?()
+      waitForIt connect() if connection
+      waitForIt populate() if onBoot and not seeded
+      server.listen address
+      waitForIt once server, 'listening'
+      listener = server
+      state = 'listening'
+      server.address()
+    onFail error
+      attempt
+        waitForIt connection.close() if connection
+      regardless
+        state = 'idle'
+      panic error
+
+  # start is idempotent during startup. Reject restarts until shutdown finishes.
+  begin = (address) ->
+    return starting if state in ['starting', 'listening']
+    return Promise.reject make Error 'Wardell is stopping' if state is 'stopping'
+    return Promise.reject make Error 'Wait for the explicit seed to finish' if state is 'seeding'
+    state = 'starting'
+    starting = bind address
+    starting
+
+  # Await app.start() before announcing availability or reading its bound port.
+  start = -> begin {host, port}
+
+  # Ignore the production host and port in a test. The promise identifies
+  # this particular bind, even if the application is later stopped and reused.
+  testBindings.set start, ->
+    panic make Error 'The test client needs an idle app' unless state is 'idle'
+    session = begin host: '127.0.0.1', port: 0
+    address = waitForIt session
+    # An old test client cannot send work to a newly started listener.
+    active = -> starting is session and state is 'listening'
+    # A late test cleanup may close its own session only.
+    close = -> stop() if starting is session
+    {address, active, close}
+
+  # drain stops accepting traffic, lets active requests finish and caps the wait.
+  drain = ->
+    server = listener
+    timer = setTimeout (-> server.closeAllConnections()), grace
+    timer.unref()
+    attempt
+      closed = once server, 'close'
+      server.close()
+      waitForIt closed
+    regardless
+      clearTimeout timer
+      listener = nothing
+      attempt
+        waitForIt connection.close() if connection
+      regardless
+        state = 'idle'
+
+  # stop is safe to call more than once, including during a pending bind.
+  stop = ->
+    if state in ['starting', 'seeding']
+      attempt
+        pending = if state is 'starting' then starting otherwise seeding
+        waitForIt pending
+      onFail
+        return
+    if state is 'idle'
+      waitForIt connection.close() if connection
+      return
+    return closing if state is 'stopping'
+    state = 'stopping'
+    closing = drain()
+    closing
+
+  # Inspect app.status() without attempting to open a connection.
+  status = -> state
+  # Identify the listener behind a probe so a late result cannot affect a restart.
+  generation = -> listener
+  {connect, seed, runSeed, start, stop, status, generation}
+
+share {lifecycle, openForTest}

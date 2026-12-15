@@ -1,0 +1,60 @@
+# Resolve each backend lazily. A Wardell-only journey never imports the original
+# Express application. The native store owns its seed and is scoped to one application.
+grab {join} from 'node:path'
+grab {once} from 'node:events'
+grab assert from 'node:assert/strict'
+
+# listen returns a base URL and an awaited cleanup operation for one transport.
+listen = (cafe, mode) ->
+  if mode is 'wardell'
+    app = cafe.wardell()
+    schemas = app.models()
+    assert.deepEqual Object.keys(schemas).sort(), ['Category', 'Item', 'LineItem', 'Order', 'User']
+    assert.equal schemas.Order.fields.lineItems.model.schema(), schemas.LineItem
+    table = app.routes()
+    assert.equal table.length, 10
+    assert.equal table.filter((route) -> route.authenticated).length, 8
+    attempt
+      address = waitForIt app.start()
+      Item = require join(process.cwd(), 'domain/models/Item.mamba')
+      assert.equal (waitForIt app.collection(Item).all()).length, 22
+      stop = app.stop
+    onFail issue
+      waitForIt app.stop()
+      panic issue
+  otherwise
+    panic make Error 'Unknown transport' unless mode is 'express'
+    server = cafe.express().listen 0, '127.0.0.1'
+    waitForIt once server, 'listening'
+    address = server.address()
+    # Close the active listener and its resources after each measured implementation.
+    stop = ->
+      closed = once server, 'close'
+      server.close()
+      waitForIt closed
+  origin = "http://127.0.0.1:#{address.port}"
+  {origin, stop, app}
+
+# Only the test fixture calls this. Explicit setup runs only on the
+# disposable persistent database. The memory cafe seeds on first boot.
+withBackend = (mode, work) ->
+  panic make Error 'Use the isolated test launcher.' unless process.env.WARDELL_PACKAGE and process.env.NODE_ENV is 'test'
+  cafe =
+    # Load the original service as the comparison baseline.
+    express: -> require join(process.cwd(), 'app-server.mamba')
+    # Boot the Wardell service from the same isolated fixture directory.
+    wardell: ->
+      createCafe = require join(process.cwd(), 'domain/app.mamba')
+      createCafe process.env
+  if mode is 'wardell'
+    return waitForIt work cafe
+  {connect, disconnect, isMemory} = require join(process.cwd(), 'config/database.mamba')
+  {seed} = require join(process.cwd(), 'config/seed.mamba')
+  waitForIt connect()
+  attempt
+    waitForIt seed() if isMemory
+    waitForIt work cafe
+  regardless
+    waitForIt disconnect()
+
+share {withBackend, listen}

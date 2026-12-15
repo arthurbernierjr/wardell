@@ -1,0 +1,114 @@
+# Bind one SQL connection lifecycle to one application. Both engines share
+# query construction, guarded edits, relation loading and model validation.
+grab {resolve} from 'node:path'
+grab {schemaFor} from './schema'
+grab {collection} from './persistent'
+grab {layout, upgrade} from './sql-schema'
+grab {storage} from './sql-storage'
+
+grab {settings, sessionFor} from './sql-session'
+
+# Build one set of layouts and collection bindings for an application.
+session = (owners, rule, address, pg, limits) ->
+  wrap = sessionFor limits, pg
+  active = nothing
+  opening = nothing
+  closing = nothing
+  plans = []
+  tables = make Map()
+  sources = make Map()
+  names = make Set()
+
+  # Never let a stale collection keep using a handle after shutdown.
+  run = (sql, values, read) ->
+    panic make Error 'Connect Wardell before using SQL' unless active
+    active.run sql, values, read
+  forEvery owner in owners
+    plan = layout schemaFor(owner), pg
+    key = plan.name.toLowerCase()
+    panic make Error 'SQL model names must differ beyond case' if names.has key
+    names.add key
+    plans.push plan
+    tables.set owner, collection owner, sources, rule?(owner), storage(plan, run), wrap.ticket
+
+  # Share concurrent opens. A failed setup is retryable with the same app.
+  open = ->
+    engine = if pg then require './postgres' otherwise require './sqlite'
+    active = wrap waitForIt engine.open address, plans, limits
+    return
+  # Open and check the database once even when startup callers overlap.
+  connect = ->
+    return Promise.reject make Error 'Database is closing' if closing
+    return Promise.resolve() if active
+    unless opening
+      opening = open().finally -> opening = nothing
+    opening
+  # Release the connection owned by this shutdown, leaving a future session independent.
+  release = ->
+    if opening
+      attempt
+        waitForIt opening
+      onFail
+        return
+    db = active
+    active = nothing
+    waitForIt db.close() if db
+  # Coordinate shutdown with an in-progress open so no handle is stranded.
+  close = ->
+    unless closing
+      closing = release().finally -> closing = nothing
+    closing
+  # Report unavailable before connect and after close.
+  ready = -> if active then active.ready() otherwise no
+  # Run app.transaction work against the current connection generation.
+  transaction = (work) ->
+    panic make Error 'Connect Wardell before using SQL' unless active
+    active.transaction work
+  {tables, connect, close, ready, transaction, ticket: wrap.ticket}
+
+# Preview without opening a database. Apply on a dedicated offline connection
+# under the same schema lock as startup. Rebuild the plan from sealed schemas.
+migration = (address, pg, limits) ->
+  # Compare two versions of the same named blueprint before touching storage.
+  plan = (before, after) ->
+    old = layout schemaFor(before), pg
+    next = layout schemaFor(after), pg
+    upgrade old, next
+  # Use store.preview Previous, Current to inspect additive statements without execution.
+  preview = (before, after) -> plan(before, after).statements
+  # Apply a reviewed migration to an offline store, e.g. store.migrate Previous, Current.
+  migrate = (before, after) ->
+    panic make Error 'Migrate a persistent file' if address is ':memory:'
+    change = plan before, after
+    engine = if pg then require './postgres' otherwise require './sqlite'
+    handle = waitForIt engine.open address, [change], limits
+    waitForIt handle.close()
+    return
+  {preview, migrate}
+
+# sqlite 'notes.db' pins a file at configuration time. Use ':memory:' for
+# a database scoped to a single connection, cleared on disconnect.
+sqlite = (filename, options = {}) ->
+  limits = settings options, no
+  unless typeof filename is 'string' and filename.trim() and not filename.includes('\x00') and not /^file:/i.test filename
+    panic make TypeError 'Expected a SQLite file path or :memory:'
+  file = if filename is ':memory:' then filename otherwise resolve filename
+  # Allocate the SQLite session for this app and its selected file.
+  bindModels = (owners, rule) -> session owners, rule, file, no, limits
+  Object.freeze Object.assign({bindModels}, migration(file, no, limits))
+
+# Require an explicit host and database. Never silently select a database
+# from the OS user when a deployment setting is incomplete.
+postgres = (uri, options = {}) ->
+  limits = settings options, yes
+  attempt
+    url = make URL uri
+    unless typeof uri is 'string' and url.protocol in ['postgres:', 'postgresql:'] and url.hostname and /^\/[^/\s]+$/.test(url.pathname) and not url.hash
+      panic make Error 'Invalid PostgreSQL URI'
+  onFail
+    panic make TypeError 'Expected a PostgreSQL URI with a database name'
+  # Allocate the PostgreSQL session for this app and its connection limits.
+  bindModels = (owners, rule) -> session owners, rule, uri, yes, limits
+  Object.freeze Object.assign({bindModels}, migration(uri, yes, limits))
+
+share {sqlite, postgres}

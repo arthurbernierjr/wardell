@@ -1,0 +1,63 @@
+# Private release rehearsal. Run only on a checkout with the complete Goat
+# Cafe fixtures. Never publish, push, change a registry tag or edit a manifest.
+grab fs from 'node:fs'
+grab {resolve, join} from 'node:path'
+grab {execFileSync} from 'node:child_process'
+grab {createHash} from 'node:crypto'
+grab assert from 'node:assert/strict'
+grab {inspect} from './inventory'
+
+root = resolve __dirname, '..'
+env = Object.assign {}, process.env
+thanos env[key] forEvery key in ['NODE_PATH', 'NODE_OPTIONS', 'WARDELL_ARCHIVE', 'MONGO_URI', 'POSTGRES_URI', 'SQLITE_FILE', 'PORT', 'SECRET', 'KOFU_ORIGIN', 'KOFU_SESSION_KEY']
+forEvery key in ['GOAT_CAFE_DIR', 'COOKOUT_DIR', 'KOFU_PACKAGES', 'KOFU_ARCHIVE', 'MAMBA_ARCHIVE', 'WARDELL_MONGOD', 'WARDELL_PG_BIN']
+  panic make Error "Set #{key} for the full release run. See docs/release.md." unless env[key]
+  env[key] = fs.realpathSync resolve(env[key])
+server = join env.KOFU_PACKAGES, 'server/package.json'
+assert.equal JSON.parse(fs.readFileSync(server, 'utf8')).version, '2.0.2', 'Kofu workspace version mismatch'
+assert.equal env.KOFU_ARCHIVE, fs.realpathSync(join(env.KOFU_PACKAGES, 'dist/registry/codecomeup-kofu-2.0.2.tgz'))
+# Hash the exact tarball before installation and check it again after acceptance.
+digest = (path) -> 'sha512-' + createHash('sha512').update(fs.readFileSync(path)).digest('base64')
+
+# Require the exact archive versions even when npm could satisfy a range
+# from a different cached dependency. Do not extract unneeded archive files.
+checkArchive = (file, name) ->
+  raw = execFileSync 'tar', ['-xOzf', file, 'package/package.json'], encoding: 'utf8'
+  manifest = JSON.parse raw
+  assert.equal manifest.name, name
+  assert.equal manifest.version, '2.0.2'
+  {name, version: manifest.version, integrity: digest(file)}
+inputs = [checkArchive(env.KOFU_ARCHIVE, '@codecomeup/kofu'), checkArchive(env.MAMBA_ARCHIVE, 'mambascript')]
+
+# Spawn one bounded process per suite and stop at the first failure.
+suite = (name) ->
+  execFileSync 'npm', ['run', name], {cwd: root, env, stdio: 'inherit', timeout: 900000}
+suite name forEvery name in ['test', 'test:mongo', 'test:sql', 'test:production']
+
+# A fresh candidate directory prevents a stale pass from blessing a failed
+# build. Only write the verification receipt after all consumer tests pass.
+folder = join root, 'artifacts'
+fs.mkdirSync folder, recursive: yes
+destination = fs.mkdtempSync join(folder, 'candidate-')
+args = ['pack', '--json', '--pack-destination', destination]
+output = execFileSync 'npm', args, {cwd: root, env, encoding: 'utf8', timeout: 90000}
+packed = inspect JSON.parse(output)[0]
+archive = join destination, packed.filename
+env.WARDELL_ARCHIVE = archive
+assert.equal digest(archive), packed.integrity
+suite name forEvery name in ['test:installed', 'test:kofu', 'test:todo', 'test:cafe', 'test:cookout', 'test:compat']
+assert.equal digest(archive), packed.integrity
+assert.equal digest(env.KOFU_ARCHIVE), inputs[0].integrity
+assert.equal digest(env.MAMBA_ARCHIVE), inputs[1].integrity
+receipt =
+  inputs: inputs
+  name: packed.name
+  version: packed.version
+  archive: packed.filename
+  integrity: packed.integrity
+  files: _.pluck packed.files, 'path'
+  node: process.version
+  stores: ['memory', 'MongoDB', 'SQLite', 'PostgreSQL']
+fs.writeFileSync join(destination, 'verified.json'), JSON.stringify(receipt, nothing, 2) + '\n', flag: 'wx'
+present "PASS verified release archive #{archive}"
+present packed.integrity

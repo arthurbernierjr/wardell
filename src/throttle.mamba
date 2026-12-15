@@ -1,0 +1,43 @@
+# Protect expensive account POST routes before parsing JSON or hashing.
+# Each application has its own fixed-window counters. Express supplies the
+# socket address with its default proxy trust settings.
+throttle = (http, options) ->
+  options = {paths: options} if Array.isArray options
+  unless options and Object.getPrototypeOf(options) is Object.prototype
+    panic make TypeError 'Expected authThrottle paths or options'
+  forEvery key in Object.keys options
+    panic make TypeError "Unknown authThrottle option #{key}" unless key in ['paths', 'limit', 'windowMs']
+  limit = options.limit orElse 30
+  windowMs = options.windowMs orElse 60000
+  unless Number.isSafeInteger(limit) and limit > 0 and Number.isSafeInteger(windowMs) and 1 <= windowMs <= 86400000
+    panic make TypeError 'Use a positive request limit and a window up to one day'
+  # Accept only explicit application paths such as /login, never pattern syntax.
+  valid = (path) -> typeof path is 'string' and /^\/[a-zA-Z0-9_.~-]+(?:\/[a-zA-Z0-9_.~-]+)*$/.test path
+  paths = options.paths
+  unless Array.isArray(paths) and paths.length and paths.every valid
+    panic make TypeError 'Expected a list of literal account paths'
+  buckets = make Map()
+  # Tell a throttled caller when to retry without revealing any account details.
+  deny = (res, delay) ->
+    res.set 'Retry-After', String(Math.ceil(delay / 1000))
+    res.status(429).json msg: 'Too many requests. Try again later.'
+
+  # Fixed expiry preserves insertion order. Evict expired entries without a
+  # timer and cap memory even when many different connections arrive at once.
+  http.post paths.slice(), (req, res, next) ->
+    now = performance.now()
+    address = req.ip
+    while buckets.size
+      first = buckets.keys().next().value
+      break if buckets.get(first).expires > now
+      buckets.delete first
+    bucket = buckets.get address
+    unless bucket
+      return deny(res, windowMs) if buckets.size >= 10000
+      bucket = {expires: now + windowMs, count: 0}
+      buckets.set address, bucket
+    return deny(res, bucket.expires - now) if bucket.count >= limit
+    bucket.count += 1
+    next()
+
+share {throttle}

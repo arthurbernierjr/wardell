@@ -1,0 +1,37 @@
+# Public data adapter entry point. memory() describes how to allocate fresh
+# collections per application. Reusing the adapter never shares its contents.
+grab {collection} from './memory'
+
+# Example: application database: memory(), models: [Item, Order]
+memory = ->
+  # Allocate a new collection map per app, even when two callers reuse memory().
+  bindModels = (owners, rule) ->
+    tables = make Map()
+    sources = make Map()
+    tables.set owner, collection(owner, sources, rule?(owner)) forEvery owner in owners
+    tables
+  Object.freeze {bindModels}
+
+# Load the optional driver only for applications that select MongoDB.
+mongo = (uri) -> require('./mongo').mongo uri
+
+# Keep SQLite and PostgreSQL drivers lazy for API-only and memory users.
+sqlite = (filename, options) -> require('./sql').sqlite filename, options
+# Load SQL support only when a caller selects postgres uri.
+postgres = (uri, options) -> require('./sql').postgres uri, options
+
+# Read an explicit destination from a Wardell environment snapshot. Reject
+# ambiguity before seeding. Leave the decision to allow memory to the app.
+configured = (config) ->
+  drivers = {MONGO_URI: mongo, POSTGRES_URI: postgres, SQLITE_FILE: sqlite}
+  names = (key forEvery key in Object.keys(drivers) when config.get(key) isnt missing)
+  if names.length > 1
+    panic make Error 'Choose only one of MONGO_URI, POSTGRES_URI or SQLITE_FILE'
+  return nothing unless names.length
+  name = names[0]
+  value = config.required name
+  if name is 'SQLITE_FILE' and value is ':memory:'
+    panic make Error 'SQLITE_FILE needs a persistent file path. Use sqlite(":memory:") directly for tests.'
+  drivers[name] value
+
+share {memory, mongo, sqlite, postgres, configured}

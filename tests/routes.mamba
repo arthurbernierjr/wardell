@@ -1,0 +1,181 @@
+# Exercise only the public package API over real HTTP, including invalid registrations.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {application, router, reply, problem} from '@codecomeup/wardell'
+
+# Each test owns a separate ephemeral listener and waits for shutdown.
+serve = (t, app) ->
+  t.after -> app.stop()
+  address = waitForIt app.start()
+  "http://127.0.0.1:#{address.port}"
+
+# Read JSON after checking the status. The failure label identifies the route.
+request = (base, method, path, status, data) ->
+  headers = {'Content-Type': 'application/json'}
+  response = waitForIt fetch base + path, {method, headers, body: JSON.stringify(data)}
+  assert.equal response.status, status, "#{method} #{path} answered #{response.status}"
+  response.json()
+
+# Make the nesting order visible in a per-request list, including async steps.
+trace = (label) ->
+  (req, res, next) ->
+    res.locals.order = res.locals.order orElse []
+    res.locals.order.push waitForIt Promise.resolve label
+    next()
+
+# Prefix params, group guards and route middleware all precede the controller.
+test 'nested declarations preserve middleware order, URL parameters and repeated query keys', (t) ->
+  app = application()
+  app.use trace 'app'
+  api = router '/api/'
+  api.use trace 'router'
+  api.group '/shops/:shop', trace('shop'), (shop) ->
+    shop.group '/orders', trace('orders'), ->
+      api.post '/:id', trace('edit'), (ctx) ->
+        reply 201,
+          id: ctx.param 'id', Number
+          shop: ctx.params.shop
+          tags: ctx.query.tag
+          count: ctx.body (edit) -> edit.count
+          order: ctx.state.order
+          mime: ctx.headers['content-type']
+  api.get '/outside', (ctx) -> ctx.state.order
+  app.mount api
+  base = waitForIt serve t, app
+  path = '/api/shops/Caf%C3%A9%20A/orders/42?tag=a&tag=b&id=9'
+  result = waitForIt request base, 'POST', path, 201, {count: 3, id: 7}
+  assert.deepEqual result.order, ['app', 'router', 'shop', 'orders', 'edit']
+  assert.equal result.shop, 'Café A'
+  assert.equal result.count, 3
+  assert.equal result.id, 42
+  assert.equal result.mime, 'application/json'
+  assert.deepEqual result.tags, ['a', 'b']
+  outside = waitForIt request base, 'GET', '/api/outside', 200
+  assert.deepEqual outside, ['app', 'router']
+
+# Authentication relies on server-side request state alone. Mounting the same
+# table twice must not share user state or application-specific guard policy.
+test 'authenticated groups reject anonymous callers and leave later routes public', (t) ->
+  api = router '/v1'
+  api.authenticated ->
+    api.get '/mine', (ctx) -> ctx.user.name
+    api.post '/mine', (ctx) -> ctx.user.name
+  api.get '/open', -> 'everyone'
+  first = application()
+  first.mount api
+  second = application()
+  second.use (req, res, next) ->
+    req.user = name: 'Ari'
+    next()
+  second.mount api
+  guest = waitForIt serve t, first
+  member = waitForIt serve t, second
+  denied = waitForIt request guest, 'POST', '/v1/mine?user=Ari', 401, user: 'Ari'
+  assert.equal denied.msg, 'Unauthorized'
+  assert.equal (waitForIt request member, 'GET', '/v1/mine', 200), 'Ari'
+  waitForIt request guest, 'GET', '/v1/mine', 401
+  assert.equal (waitForIt request guest, 'GET', '/v1/open', 200), 'everyone'
+  snapshot = first.routes()
+  snapshot[0].authenticated = no
+  snapshot.pop()
+  assert.equal first.routes()[0].authenticated, yes
+  assert.equal first.routes().length, 3
+
+# Register a complete resource and a read-only one. Unsupported actions stay absent.
+test 'resources expose only the supplied functional actions', (t) ->
+  app = application()
+  books =
+    # Return a deterministic collection for GET on the resource root.
+    index: -> ['Rails']
+    # Echo submitted data with an explicit created status.
+    create: (ctx) -> reply 201, ctx.body()
+    # Expose the captured segment to verify member route matching.
+    show: (ctx) -> ctx.params.id
+    # Return the method to distinguish PUT from PATCH dispatch.
+    update: (ctx) -> ctx.request.method
+    # Use the member ID to prove DELETE reached the intended action.
+    destroy: (ctx) -> "Removed #{ctx.params.id}"
+  app.resources 'books', books
+  app.resources '/public', index: books.index
+  app.options '/books', -> ['GET', 'POST']
+  base = waitForIt serve t, app
+  assert.deepEqual (waitForIt request base, 'GET', '/books', 200), ['Rails']
+  assert.deepEqual (waitForIt request base, 'OPTIONS', '/books', 200), ['GET', 'POST']
+  added = waitForIt request base, 'POST', '/books', 201, title: 'Wardell'
+  assert.equal added.title, 'Wardell'
+  assert.equal (waitForIt request base, 'GET', '/books/21', 200), '21'
+  forEvery verb in ['PUT', 'PATCH']
+    assert.equal (waitForIt request base, verb, '/books/21', 200), verb
+  assert.equal (waitForIt request base, 'DELETE', '/books/21', 200), 'Removed 21'
+  waitForIt request base, 'GET', '/public', 200
+  waitForIt request base, 'POST', '/public', 404
+  waitForIt request base, 'GET', '/public/21', 404
+
+# Explicit HEAD is resolved before GET. A malformed URL cannot escape the JSON error handler.
+test 'HEAD, malformed parameters, missing params and reader errors', (t) ->
+  app = application()
+  app.head '/items/:id', -> reply 202, 'ok'
+  app.get '/items/:id', (ctx) -> ctx.param 'id'
+  app.get '/absent', (ctx) -> ctx.param 'name'
+  app.post '/read', (ctx) ->
+    ctx.body (value) -> panic problem 422, 'Try again'
+  base = waitForIt serve t, app
+  response = waitForIt fetch base + '/items/1', method: 'HEAD'
+  assert.equal response.status, 202
+  assert.equal (waitForIt response.text()), ''
+  waitForIt request base, 'GET', '/items/%XX', 400
+  waitForIt request base, 'GET', '/absent', 400
+  waitForIt request base, 'POST', '/read', 422, {}
+
+# Reject a malformed group completely. Its partial routes must not shadow a later registration.
+test 'failed group and resource declarations are rolled back', (t) ->
+  app = application()
+  # Introduce a conflicting declaration and check the whole batch rolls back.
+  conflict = ->
+    app.authenticated ->
+      app.get '/books/:id', -> 'hidden'
+      app.get '/BOOKS/:other', -> 'duplicate'
+  assert.throws conflict, /Duplicate route/
+  assert.throws (-> app.resources '/items', index: (-> 1), show: 2), /controller/
+  assert.equal app.routes().length, 0
+  app.get '/books/:id', -> 'public'
+  assert.throws (-> app.head '/books/:id', -> 1), /HEAD/
+  base = waitForIt serve t, app
+  assert.equal (waitForIt request base, 'GET', '/books/4', 200), 'public'
+  waitForIt request base, 'GET', '/items', 404
+
+# Mounting a child merges prefix parameters, guards and middleware once.
+test 'a conflicting mount is atomic and snapshots are independent of later edits', (t) ->
+  app = application()
+  child = router '/menu'
+  child.get '/a', -> 'one'
+  child.get '/b', -> 'two'
+  app.get '/menu/b', -> 'taken'
+  assert.throws (-> app.mount child), /Duplicate route/
+  app.group '/store/:shop', -> app.mount child
+  child.get '/later', -> 'late'
+  assert.equal app.routes().length, 3
+  base = waitForIt serve t, app
+  waitForIt request base, 'GET', '/menu/a', 404
+  waitForIt request base, 'GET', '/store/main/menu/later', 404
+  assert.equal (waitForIt request base, 'GET', '/store/main/menu/b', 200), 'two'
+
+# Validate early to prevent ambiguous names or leaked middleware.
+test 'bad route definitions fail at registration', ->
+  api = router()
+  assert.throws (-> router 1), TypeError
+  assert.throws (-> api.get '/:id/:id', -> 1), /Duplicate parameter/
+  assert.throws (-> api.get '/items?x', -> 1), /Invalid route/
+  assert.throws (-> api.post '/x', 4, -> 1), /middleware/
+  assert.throws (-> api.get '/x'), /controller/
+  assert.throws (-> api.resources '/x', {}), /resource action/
+  assert.throws (-> api.group '/', -> waitForIt Promise.resolve 1), /synchronous/
+  assert.throws (-> application unauthorized: 1), /unauthorized/
+  app = application()
+  assert.throws (-> app.group '/test', -> app.use trace 'unexpected'), /middleware/
+
+  assert.throws (-> app.head '/_Wardell/live/', -> 1), /Reserved health/
+  health = router '/_wardell'
+  health.get '/ready', -> 1
+  assert.throws (-> app.mount health), /Reserved health/
+  assert.deepEqual app.routes(), []

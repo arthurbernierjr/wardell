@@ -1,0 +1,130 @@
+# Build the complete Kofu Todo fixture against installed release archives.
+# Wardell owns HTTP and lifecycle. Kofu retains actions, SSR and the viewer.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {randomBytes} from 'node:crypto'
+grab {execFileSync} from 'node:child_process'
+grab {createRequire} from 'node:module'
+grab {withMongo} from './cafe/mongo'
+
+packages = resolve process.env.KOFU_PACKAGES
+{freePort, launch, stop} = require join packages, 'server/tests/runtime.mamba'
+{chromium} = require join packages, 'server/node_modules/playwright'
+
+# Only change the package prefix and the listener in the isolated copy.
+# For example, an action that imports @kofu/server now loads the npm export.
+prepareTodo = (root, uri) ->
+  source = join packages, 'core/tests/fixtures/todos'
+  forEvery name in ['main.mamba','server.mamba','client.mamba','api','app','database','shared','tests']
+    fs.cpSync join(source,name), join(root,name), recursive: yes
+  forEvery file in fs.readdirSync(root,{recursive:yes}) when file.endsWith '.mamba'
+    target = join root, file
+    code = fs.readFileSync(target,'utf8').replaceAll "'@kofu/", "'@codecomeup/kofu/"
+    fs.writeFileSync target, code
+  file = join root,'server.mamba'
+  code = fs.readFileSync file,'utf8'
+  listener = /    server = listen app, port,[\s\S]*?\n    server\n/
+  assert.match code, listener
+  body = [
+    '    host = application {port, json: no}'
+    '    host.mount app'
+    '    waitForIt host.start()'
+    '    close = ->'
+    '      waitForIt host.stop()'
+    '      waitForIt mongo.close()'
+    "    process.once 'SIGTERM', close"
+    '    host'
+    ''
+  ].join '\n'
+  fs.writeFileSync file, "grab {application} from '@codecomeup/wardell'\n" + code.replace(listener,body)
+  fs.writeFileSync join(root,'package.json'), '{"private":true}'
+  env = {PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV:'test',TEST_MONGO_URI:uri}
+  # Keep the npm and test processes in this disposable project only.
+  run = (command,args) -> execFileSync command,args,{cwd:root,env,stdio:'inherit',timeout:120000}
+  archives = ['WARDELL_ARCHIVE','MAMBA_ARCHIVE','KOFU_ARCHIVE'].map (key) -> resolve process.env[key]
+  run 'npm', ['install','--offline','--ignore-scripts','--no-save','--no-fund','--no-audit'].concat archives
+  forEvery suite in ['todos','actions']
+    run 'node_modules/.bin/mamba', ["tests/#{suite}.mamba"]
+  local = createRequire join root,'package.json'
+  {buildApp} = local '@codecomeup/kofu/server/build'
+  waitForIt buildApp {root,outdir:join(root,'dist')}
+
+# Change one task through the UI, check its persistent revision and restart
+# the host. An unrelated browser context must have an empty task list.
+exercise = (root, uri) ->
+  port = waitForIt freePort()
+  origin = "http://127.0.0.1:#{port}"
+  env = {PORT:String(port),KOFU_ORIGIN:origin,MONGO_URI:uri,KOFU_SESSION_KEY:randomBytes(32).toString('hex')}
+  {MongoClient} = require 'mongodb'
+  client = make MongoClient uri
+  dist = join root,'dist'
+  attempt
+    waitForIt client.connect()
+    rows = client.db().collection 'todos'
+    child = waitForIt launch dist,env
+    probe = waitForIt fetch origin + '/_wardell/ready'
+    assert.equal (waitForIt probe.json()).ready, yes
+    browser = waitForIt chromium.launch()
+    page = waitForIt browser.newPage()
+    page.setDefaultTimeout 6000
+    errors = []
+    page.on 'pageerror', (err) -> errors.push err.message
+    # Wait for exact counter text so a stale partial match cannot pass.
+    see = (text) -> page.getByText(text,{exact:yes}).waitFor()
+    # Address each task control by its accessible name.
+    click = (name) -> page.getByRole('button',{name,exact:yes}).click()
+    waitForIt page.goto origin
+    waitForIt see '0 of 0 done'
+    waitForIt page.getByLabel('New task').fill 'Read'
+    waitForIt click '+ Add'
+    waitForIt see '0 of 1 done'
+    task = waitForIt rows.findOne()
+    assert.equal task.revision, 1
+    waitForIt page.getByRole('checkbox').click()
+    waitForIt see '1 of 1 done'
+    waitForIt click 'Active'
+    waitForIt see 'No tasks in this view.'
+    waitForIt click 'Done'
+    waitForIt click 'Edit Read'
+    waitForIt page.getByLabel('Rename task').fill 'Read a chapter'
+    waitForIt click 'Save'
+    waitForIt see 'Read a chapter'
+    saved = waitForIt rows.findOne {_id:task._id}
+    assert.equal saved.revision, 3
+    assert.equal saved.done, yes
+    waitForIt stop child
+    child = waitForIt launch dist,env
+    response = waitForIt page.reload()
+    assert.match (waitForIt response.text()), /Read a chapter/
+    waitForIt see '1 of 1 done'
+    stranger = waitForIt browser.newPage()
+    waitForIt stranger.goto origin
+    waitForIt stranger.getByText('0 of 0 done',{exact:yes}).waitFor {timeout:6000}
+    waitForIt click 'Remove Read a chapter'
+    waitForIt see '0 of 0 done'
+    assert.equal (waitForIt rows.countDocuments()),0
+    assert.deepEqual errors,[]
+    present 'PASS Todo · Wardell listener, MongoDB, create, toggle, filter, edit, restart, SSR, viewer isolation and remove'
+  regardless
+    waitForIt browser?.close()
+    waitForIt stop child if child
+    waitForIt client.close()
+
+# Never use a configured application database. Both the fresh mongod and
+# the generated consumer are scoped to a single test run.
+verifyTodo = ->
+  base = fs.mkdtempSync join(tmpdir(),'wardell-todo-')
+  attempt
+    root = join base,'app'
+    fs.mkdirSync root
+    waitForIt withMongo base,process.env.WARDELL_MONGOD,(uri) ->
+      waitForIt prepareTodo root,uri
+      waitForIt exercise root,uri
+  regardless
+    fs.rmSync base,{recursive:yes,force:yes}
+
+verifyTodo().catch (err) ->
+  complain err
+  process.exitCode = 1

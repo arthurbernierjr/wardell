@@ -1,0 +1,68 @@
+# The route, short navigation label and original guide travel together.
+# Each diagram follows one concrete question through three observable states.
+sections = [
+  ['Start here', [
+    ['index', 'Getting started', 'README.md', 'What happens when two notes have the same title?', 'POST /api/notes', 'Save “Learn Wardell”', '201 Created', 'One new note saved', '409 Conflict', 'Repeat the same title']
+    ['tour', 'How Wardell works', 'docs/tour.md', 'Where does the response come from?', 'Request', 'GET /api/menu/42', 'Controller', 'Read the id from the URL', 'JSON', 'Return the id and size']
+    ['cli', 'Command line', 'docs/cli.md', 'How do I get a server running?', 'wardell new', 'Create the project', 'npm install', 'Resolve its dependencies', 'npm run dev', 'Open the printed URL']
+    ['notes', 'Notes API', 'starter/README.md', 'Where does a new note go?', 'Route', 'Match the POST request', 'Controller', 'Read the title', 'Note', 'Enforce uniqueness']
+  ]]
+  ['Handle requests', [
+    ['routing', 'Routes & controllers', 'docs/routing.md', 'How does Wardell find a menu item?', 'GET', '/api/shops/main/items/42', 'Route', '/items/:id in the group', 'Controller', 'Read “42” from the path']
+    ['input', 'Validation', 'docs/input.md', 'Can a customer order half a burger?', 'Request', 'newQty = 1.5', 'Integer reader', 'Reject the fraction', '400 Bad Request', 'Leave the cart alone']
+    ['auth', 'Authentication', 'docs/auth.md', 'What if a signed-in customer deletes their account?', 'Bearer token', 'Verify the signature', 'Account lookup', 'No matching user', '401 Unauthorized', 'Stop before the order']
+    ['testing', 'HTTP tests', 'docs/testing.md', 'What does a request test exercise?', 'Client', 'Open a loopback port', 'Application', 'Run the actual route', 'Assertion', 'Check status and body']
+  ]]
+  ['Keep data', [
+    ['models', 'Models & snapshots', 'docs/models.md', 'Which price belongs on yesterday’s receipt?', 'Order placed', 'Burger · $5.95', 'Menu updated', 'Burger · $8.00', 'Paid receipt', 'Still $5.95']
+    ['memory', 'Memory', 'docs/memory.md', 'Can two test apps accidentally share a cart?', 'One blueprint', 'Declare Order once', 'Application A', 'Create a cart in memory', 'Application B', 'Its own store stays empty']
+    ['relations', 'Relations', 'docs/relations.md', 'Why don’t 22 dishes need 22 category queries?', 'Read dishes', 'Collect 22 references', 'Group IDs', 'Keep 7 distinct categories', 'One batch', 'Attach a copy to each dish']
+    ['mongo', 'MongoDB', 'docs/mongo.md', 'What survives a restart?', 'First process', 'Save the order', 'Restart', 'Close the old client', 'Next process', 'Find it in the same database']
+    ['sql', 'PostgreSQL & SQLite', 'docs/sql.md', 'What stops a second checkout?', 'Two open tabs', 'Both read revision 3', 'First checkout', 'Write revision 4', 'Second checkout', 'Revision 3 no longer matches']
+  ]]
+  ['Build the app', [
+    ['boot', 'Startup & seeding', 'docs/boot.md', 'How do we keep a price change?', 'Seed once', 'Load the menu', 'Edit', 'Raise a price to $8', 'Restart', 'Skip reseeding to keep $8']
+    ['kofu', 'Kofu pages', 'docs/kofu.md', 'When does the form become interactive?', 'Server', 'Send the first note as HTML', 'Browser', 'Show it before scripts run', 'Hydration', 'Attach the form handlers']
+    ['field-notes', 'Full-stack starter', 'starter/kofu/README.md', 'What happens when I submit the form?', 'Kofu form', 'Collect the title', 'Wardell API', 'Validate and save', 'Browser', 'Show the new note']
+    ['todo', 'Todo & MongoDB', 'docs/todo.md', 'Did the checkmark survive a restart?', 'Add Read', 'Revision 1', 'Check it off', 'Revision 2', 'Reload', 'Still done']
+    ['cafe', 'Goat Cafe', 'spec/goat-cafe/README.md', 'Why is the total $2.85?', 'Cupcake', 'Save a 95¢ quote', 'Quantity', 'Multiply by three', 'Receipt', 'Display 285¢ as $2.85']
+    ['cookout', 'Cookout', 'docs/cookout.md', 'How can one follow appear in two lists?', 'Ann follows Bob', 'Check both block lists', 'One edge', 'Record Ann → Bob once', 'Two views', 'Following and followers']
+    ['acceptance', 'Cafe tests', 'docs/acceptance.md', 'How do we check a complete order?', 'Browser', 'Sign in and order', 'API', 'Checkout once', 'Storage', 'Verify the original quote']
+    ['applications', 'Application examples', 'docs/applications.md', 'Who handles the save?', 'Wardell host', 'Accept a request', 'Kofu action', 'Identify the viewer', 'Repository', 'Write one task']
+  ]]
+  ['Reference', [
+    ['diagnostics', 'Troubleshooting', 'docs/diagnostics.md', 'Why did the second save fail?', 'Submit', 'Send the same title', 'Compare', 'The title is taken', '409 Conflict', 'Keep the first note']
+    ['release', 'Package checks', 'docs/release.md', 'What exactly did we test?', 'Pack', 'Inspect the file list', 'Install', 'Start outside the checkout', 'Verify', 'Compare archive digests']
+    ['reference', 'API reference', 'docs/reference.md', 'Which API owns each step?', 'application()', 'Create an isolated app', 'app.get', 'Register a handler', 'app.start()', 'Bind the listener']
+    ['releases', 'Releases', 'docs/releases.md', 'How do I check a new version?', 'CLI version', 'Look for 2.0.2', 'Run the tests', 'Try a rejected save', 'Restart', 'Read saved data']
+  ]]
+]
+# Give readers a reason to follow each diagram before introducing the API.
+introductions =
+  index: 'Wardell is a backend framework for MambaScript. Try saving the same note twice to see how Wardell handles a request.'
+  tour: 'Trace a single request from the browser to a line of MambaScript and back. Watch where Wardell hands control to your code.'
+  cli: 'Create a project, start it and find out which file runs when you type a command.'
+  notes: 'Send your first note without a browser. Then ask the API for the saved list and compare the two responses.'
+  routing: 'A method and a path tell Wardell which function to call. Follow a menu lookup to see where the item ID enters the picture.'
+  input: 'Decide which quantities mean “change my order” and which ones should send a useful error back to the customer.'
+  auth: 'Signing in answers “Who is this?” Checking who owns the order answers “Can they change it?” Your handler needs both answers.'
+  testing: 'Use the test client to send two requests to the same checkout and check what happened to the order.'
+  models: 'Separate the price you can change on the menu from the price you promised a customer.'
+  memory: 'Run two copies of the cafe in one process. Which carts should each copy be able to see?'
+  relations: 'Load the categories for a whole menu together, then match each dish to its category.'
+  mongo: 'Close the database connection, open a fresh one and check that the receipt is still there.'
+  sql: 'Follow a checkout through SQLite and PostgreSQL. See how the database decides which write wins when two tabs race.'
+  boot: 'Give a new cafe its first menu while protecting the changes its owner makes after opening day.'
+  kofu: 'Compare the HTML Wardell sends with the page Kofu makes interactive in the browser.'
+  'field-notes': 'Run the full-stack starter and follow one note from a form submission to the list on screen.'
+  todo: 'Use a second browser and a server restart to check two different promises. Your tasks stay saved and your list stays yours.'
+  cafe: 'Follow an order from menu to receipt. At each step, check which decisions belong to the server.'
+  cookout: 'A single follow changes two profiles. Trace the relationship from both sides and check who can change it.'
+  acceptance: 'Check the same order through the API and the browser, then repeat it with different storage engines.'
+  applications: 'Find out which parts of each application run in Wardell and which behaviors the browser tests actually prove.'
+  diagnostics: 'Use the request, the status code and the response body to narrow down a failed save.'
+  release: 'Pack Wardell and install it in a separate project to catch missing files and accidental dependencies on the source checkout.'
+  reference: 'Look up the calls that build an app, register routes, store records and test responses.'
+  releases: 'Check the version you have installed and see which starter and database combinations were exercised for this release.'
+
+share {sections, introductions}

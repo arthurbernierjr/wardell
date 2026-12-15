@@ -1,0 +1,179 @@
+# The public test client crosses the same HTTP boundary as the browser.
+# Run with npm run test:cafe-spec or npm run test:mongo after building.
+grab {randomUUID} from 'node:crypto'
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {client} from '@codecomeup/wardell/testing'
+grab createCafe from '../app.mamba'
+
+# The isolated database launcher passes only the port of its disposable
+# child. Ignore inherited connection settings. Every test gets a new store.
+flag = '--cafe-test-port='
+option = _.find process.argv, (value) -> value.startsWith flag
+if option
+  port = option.slice flag.length
+  assert.match port, /^[1-9][0-9]{0,4}$/
+  assert.ok Number(port) <= 65535
+  present 'Goat Cafe client suite on disposable MongoDB'
+
+# The SQL launcher creates private stores before this process starts.
+# No settings are read from the environment or a configured application.
+sqlOption = _.find process.argv, (value) -> value.startsWith '--cafe-test-sql='
+if sqlOption
+  {readFileSync} = require 'node:fs'
+  stores = JSON.parse readFileSync(sqlOption.slice('--cafe-test-sql='.length), 'utf8')
+  present 'Goat Cafe client suite on disposable SQL databases'
+
+# Seed an isolated menu and open a test client with automatic cleanup.
+openCafe = (t) ->
+  settings = NODE_ENV: 'test'
+  if option
+    settings.MONGO_URI = "mongodb://127.0.0.1:#{port}/cafe_#{randomUUID()}"
+    settings.SECRET = randomUUID()
+  if sqlOption
+    assert.ok stores.length
+    Object.assign settings, stores.shift(), SECRET: randomUUID()
+  app = createCafe settings
+  waitForIt app.runSeed() if option or sqlOption
+  http = waitForIt client app
+  t.after -> http.close()
+  http
+
+# Keep the unsigned client available for another customer's registration.
+join = (http, name) ->
+  credentials =
+    name: name
+    email: "#{name}@example.com"
+    password: randomUUID()
+  token = waitForIt http.post('/api/users', credentials).expect 200
+  http.bearer token
+
+# Check both access control and completeness of the fixture menu.
+test 'The menu requires a customer and lists all 22 dishes', (t) ->
+  http = waitForIt openCafe t
+  waitForIt http.get('/api/items').expect 401
+  ann = waitForIt join http, 'Ann'
+  menu = waitForIt ann.get('/api/items').expect 200
+  assert.equal menu.length, 22
+  assert.equal menu[0].name, 'Hamburger'
+  single = waitForIt ann.get("/api/items/#{menu[0]._id}").expect 200
+  assert.equal single.category, menu[0].category._id
+
+# Use two accounts to prove a paid order is visible only to its owner.
+test 'Two burgers and a taco become one receipt for Ann alone', (t) ->
+  http = waitForIt openCafe t
+  ann = waitForIt join http, 'Ann'
+  bob = waitForIt join http, 'Bob'
+  menu = waitForIt ann.get('/api/items').expect 200
+  # Choose a named menu item without assuming a particular database ID.
+  dish = (name) -> _.find menu, (item) -> item.name is name
+  burger = dish 'Hamburger'
+  taco = dish 'Taco'
+  base = '/api/orders/cart'
+  forEvery item in [burger, burger, taco]
+    waitForIt ann.post("#{base}/items/#{item._id}").expect 200
+
+  cart = waitForIt ann.get(base).expect 200
+  assert.equal cart.lineItems.length, 2
+  assert.equal cart.totalQty, 3
+  assert.equal cart.orderTotal, 13.85
+
+  paid = waitForIt ann.post("#{base}/checkout").expect 200
+  assert.equal paid._id, cart._id
+  assert.equal paid.isPaid, yes
+  fresh = waitForIt ann.get(base).expect 200
+  assert.notEqual fresh._id, paid._id
+  assert.equal fresh.totalQty, 0
+
+  mine = waitForIt ann.get('/api/orders/history').expect 200
+  theirs = waitForIt bob.get('/api/orders/history').expect 200
+  assert.equal mine[0]._id, paid._id
+  assert.deepEqual theirs, []
+
+# Exercise line removal through the API and reject payment on an empty order.
+test 'A quantity of zero removes a line. An empty cart cannot check out.', (t) ->
+  http = waitForIt openCafe t
+  ann = waitForIt join http, 'Ann'
+  menu = waitForIt ann.get('/api/items').expect 200
+  itemId = menu[0]._id
+  base = '/api/orders/cart'
+  waitForIt ann.post("#{base}/items/#{itemId}").expect 200
+  # Vary only the quantity so the target stays the same across requests.
+  edit = (newQty) -> ann.put "#{base}/qty", {itemId, newQty}
+  waitForIt edit(1.5).expect 400
+  waitForIt edit(-1).expect 400
+  waitForIt edit(100).expect 400
+  empty = waitForIt edit(0).expect 200
+  assert.equal empty.lineItems.length, 0
+  waitForIt ann.post("#{base}/checkout").expect 409
+
+# Two concurrent writes must preserve both additions to a shared line.
+test 'Two simultaneous additions keep both units', (t) ->
+  http = waitForIt openCafe t
+  ann = waitForIt join http, 'Ann'
+  menu = waitForIt ann.get('/api/items').expect 200
+  base = '/api/orders/cart'
+  # Use the same customer and menu ID for both competing requests.
+  add = -> ann.post("#{base}/items/#{menu[0]._id}").expect 200
+  waitForIt Promise.all [add(), add()]
+  cart = waitForIt ann.get(base).expect 200
+  assert.equal cart.lineItems.length, 1
+  assert.equal cart.totalQty, 2
+  # Compare both HTTP statuses to detect a second successful checkout.
+  pay = -> ann.post("#{base}/checkout").status()
+  statuses = waitForIt Promise.all [pay(), pay()]
+  assert.deepEqual statuses.sort(), [200, 409]
+
+# Registration, sign-in and expiration should agree without any access to
+# internal account records. A signed-in view must leave the guest anonymous.
+test 'A returning customer gets a fresh login and the same cart', (t) ->
+  http = waitForIt openCafe t
+  credentials = email: 'ann@example.com', password: randomUUID()
+  form = Object.assign {name: 'Ann'}, credentials
+  users = '/api/users'
+  token = waitForIt http.post(users, form).expect 200
+  ann = http.bearer token
+  cart = waitForIt ann.get('/api/orders/cart').expect 200
+  waitForIt http.post(users, form).expect 400
+  waitForIt http.post(users + '/login', {email: credentials.email, password: randomUUID()}).expect 400
+  loggedIn = waitForIt http.post(users + '/login', credentials).expect 200
+  returning = http.bearer loggedIn
+  same = waitForIt returning.get('/api/orders/cart').expect 200
+  assert.equal same._id, cart._id
+  expires = waitForIt returning.get(users + '/check-token').expect 200
+  claims = JSON.parse Buffer.from(loggedIn.split('.')[1], 'base64url').toString()
+  assert.equal Date.parse(expires), claims.exp * 1000
+  assert.equal claims.exp - claims.iat, 86400
+  waitForIt http.get(users + '/check-token').expect 401
+
+# Verify the cart through a second read, including its revision and current price.
+test 'Rejected edits leave the original burger and its quote intact', (t) ->
+  http = waitForIt openCafe t
+  ann = waitForIt join http, 'Ann'
+  menu = waitForIt ann.get('/api/items').expect 200
+  itemId = menu[0]._id
+  base = '/api/orders/cart'
+  original = waitForIt ann.post("#{base}/items/#{itemId}").expect 200
+  error = waitForIt ann.put("#{base}/qty", {itemId, newQty: 2, price: 0}).expect 400
+  assert.equal error.errors[0].field, 'body'
+  assert.equal error.errors[0].code, 'unknown'
+  assert.ok not JSON.stringify(error).includes 'price'
+  waitForIt ann.post("#{base}/checkout", {isPaid: yes}).expect 400
+  assert.deepEqual (waitForIt ann.get(base).expect 200), original
+  assert.deepEqual (waitForIt ann.get('/api/orders/history').expect 200), []
+
+# Reuse the same email on two independent applications. Even simultaneous
+# sessions with equal customer names must have separate identities and carts.
+test 'Two cafes keep customer accounts and signing keys isolated', (t) ->
+  first = waitForIt openCafe t
+  second = waitForIt openCafe t
+  form = name: 'Ann', email: 'ann@example.com', password: randomUUID()
+  # Create the same identity through each isolated app to detect shared storage.
+  register = (http) -> http.post('/api/users', form).expect 200
+  [left, right] = waitForIt Promise.all [register(first), register(second)]
+  path = '/api/orders/cart'
+  waitForIt first.bearer(right).get(path).expect 401
+  waitForIt second.bearer(left).get(path).expect 401
+  a = waitForIt first.bearer(left).get(path).expect 200
+  b = waitForIt second.bearer(right).get(path).expect 200
+  assert.notEqual a._id, b._id

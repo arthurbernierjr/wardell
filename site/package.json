@@ -1,0 +1,14 @@
+{
+  "name": "wardell-guide",
+  "version": "2.0.2",
+  "private": true,
+  "scripts": {
+    "build": "mamba --strict build.mamba",
+    "start": "npm run build && mamba --strict serve.mamba",
+    "test": "npm run build && mamba --strict check.mamba"
+  },
+  "devDependencies": {
+    "marked": "15.0.12",
+    "playwright": "1.65.2"
+  }
+}

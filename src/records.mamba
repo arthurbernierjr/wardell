@@ -1,0 +1,155 @@
+# Storage records are plain data. Rebuild models on every read so mutating a
+# returned record cannot change a stored document, its quotes or its indexes.
+grab {isDeepStrictEqual} from 'node:util'
+grab {randomBytes} from 'node:crypto'
+grab {problem} from './responses'
+grab {schemaFor, scalar, portableText} from './schema'
+
+# ID strings fit the cafe's existing 24-hex URL contract. The counter breaks
+# ties when a user opens two orders within a single second.
+prefix = randomBytes(5).toString 'hex'
+sequence = randomBytes(3).readUIntBE 0, 3
+# Issue a sortable 24-digit hexadecimal ID for a new parent or embedded record.
+nextId = ->
+  sequence = (sequence + 1) % 16777216
+  seconds = Math.floor(Date.now() / 1000).toString(16).padStart 8, '0'
+  seconds + prefix + sequence.toString(16).padStart(6, '0')
+
+# Require plain filters and patches. Never execute a caller's query operators.
+plain = (values) ->
+  unless values and typeof values is 'object' and Object.getPrototypeOf(values) is Object.prototype
+    panic make TypeError 'Expected a plain object'
+  values
+
+# Only persisted scalar columns and managed metadata can be queried or sorted.
+column = (schema, key) ->
+  return if key in ['_id', '__v'] or (schema.timestamps and key in ['createdAt', 'updatedAt'])
+  unless Object.hasOwn(schema.fields, key) and schema.fields[key].kind in ['text', 'email', 'integer', 'boolean', 'belongsTo']
+    panic make TypeError "Invalid query field #{key}"
+  schema.fields[key]
+
+# Normalize email and trimmed keys just as writes do. Copy the filter so that
+# future changes to the caller's object cannot broaden a guarded operation.
+predicate = (schema, values) ->
+  filter = {}
+  forEvery name in Object.keys plain values
+    field = column schema, name
+    value = values[name]
+    if field and field.kind isnt 'belongsTo'
+      filter[name] = scalar field, value
+    otherwise if name is '__v'
+      panic make TypeError 'Expected a revision' unless Number.isSafeInteger value
+      filter[name] = value
+    otherwise
+      panic make TypeError "Expected a string for #{name}" unless portableText value
+      filter[name] = value
+  filter
+
+# Writes cannot override IDs, timestamps, revisions or virtual associations.
+attributes = (schema, values) ->
+  copy = {}
+  forEvery name in Object.keys plain values
+    unless Object.hasOwn(schema.fields, name) and schema.fields[name].kind isnt 'hasMany'
+      panic make TypeError "Invalid write field #{name}"
+    panic make TypeError "Missing value for #{name}" if values[name] is missing
+    copy[name] = values[name]
+  copy
+
+# A scalar comparison never treats false, zero or missing as interchangeable.
+matches = (record, filter) ->
+  forEvery key in Object.keys filter
+    return no unless record[key] is filter[key]
+  yes
+
+# Store private fields explicitly. JSON serialization would lose password hashes.
+# Preserve existing embedded IDs and creation times on edits. Only changed
+# children receive an updated timestamp. Raw caller objects never enter storage.
+pack = (schema, row, prior, now) ->
+  saved = _id: if prior then prior._id otherwise nextId()
+  forEvery field in schema.columns
+    name = field.name
+    value = row[name]
+    if value is missing
+      panic make TypeError "Missing defaulted field #{name}" if Object.hasOwn(field, 'default')
+      continue
+    if field.kind is 'embedsMany'
+      old = make Map()
+      if prior
+        old.set child._id, child forEvery child in prior[name]
+      childSchema = schemaFor field.model
+      saved[name] = value.map (child) ->
+        previous = old.get child._id
+        if child._id isnt missing
+          panic make TypeError 'Unknown or duplicate embedded ID' unless previous
+          old.delete child._id
+        pack childSchema, child, previous, now
+    otherwise
+      if field.kind is 'belongsTo' and not portableText value
+        panic make TypeError "Expected an ID for #{name}"
+      saved[name] = value
+  if schema.timestamps
+    saved.createdAt = if prior then prior.createdAt otherwise now
+    saved.updatedAt = now
+    if prior and prior.__v is missing
+      saved.updatedAt = prior.updatedAt
+      saved.updatedAt = now unless isDeepStrictEqual saved, prior
+  saved
+
+# Translate a unique constraint failure without disclosing the rejected values.
+duplicate = (keys) ->
+  issue = make Error 'Duplicate key'
+  issue.code = 11000
+  issue.fields = keys.slice()
+  panic issue
+
+# A guarded edit can fail because of deletion, a new revision or a changed owner.
+conflict = -> panic problem 409, 'Record changed. Reload and try again.'
+
+# Both stores use the same rules for validation, IDs, quotes and revisions.
+encode = (schema, model, previous, check) ->
+  if previous and (model._id isnt previous._id or model.__v isnt previous.__v)
+    panic make TypeError 'Record identity and revision are managed'
+  model.validate()
+  row = pack schema, model, previous, (make Date()).toISOString()
+  check row if check
+  row.__v = if previous then previous.__v + 1 otherwise 0
+  row
+
+# Verify origin and capture guard fields before waiting for a database.
+revision = (Owner, issued, record, change, options) ->
+  unless record areYouA Owner and typeof change is 'function' and change.constructor.name isnt 'AsyncFunction'
+    panic make TypeError 'Expected a record and a synchronous edit'
+  forEvery key in Object.keys plain options
+    panic make TypeError "Unknown revision option #{key}" unless key in ['guard', 'retries']
+  guard = predicate schemaFor(Owner), options.guard orElse {}
+  budget = options.retries orElse 0
+  unless Number.isSafeInteger(budget) and budget >= 0
+    panic make TypeError 'Expected a nonnegative retry count'
+  stamp = issued.get record
+  conflict() unless stamp and stamp.id is record._id and stamp.version is record.__v
+  {guard, budget, id: stamp.id, version: stamp.version}
+
+# Patch only declared attributes and rebuild embedded instances for an array edit.
+patch = (Owner, changes) ->
+  schema = schemaFor Owner
+  (draft) ->
+    forEvery key in Object.keys changes
+      if schema.fields[key].kind is 'embedsMany'
+        input = {}
+        input[key] = changes[key]
+        draft[key] = (make Owner input)[key]
+      otherwise
+        draft[key] = changes[key]
+    draft
+
+# Separate an upsert's lookup key from the attributes that may change.
+keyedWrite = (schema, selector, values) ->
+  filter = predicate schema, selector
+  panic make TypeError 'Expected a nonempty selector' unless Object.keys(filter).length
+  fields = attributes schema, filter
+  changes = attributes schema, values
+  forEvery key in Object.keys changes when Object.hasOwn fields, key
+    panic make TypeError "Cannot override selector #{key}"
+  {filter, fields, changes}
+
+share {column, predicate, attributes, matches, duplicate, conflict, encode, revision, patch, keyedWrite}

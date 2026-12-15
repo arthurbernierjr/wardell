@@ -1,0 +1,330 @@
+# Exercise failure timing at the pool and worker boundaries. The real
+# engines run separately in test:mongo, test:sql and test:production.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {EventEmitter} from 'node:events'
+grab Module from 'node:module'
+grab {channel} from 'node:diagnostics_channel'
+grab {Model} from '@codecomeup/wardell'
+grab {mongo, sqlite} from '@codecomeup/wardell/data'
+grab {sessionFor, settings} from '../dist/sql-session'
+grab {storage} from '../dist/sql-storage'
+grab {layout, identifier} from '../dist/sql-schema'
+grab pg from '../dist/postgres'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab fs from 'node:fs'
+
+# Create two independent versions with the same table name.
+version = (change) ->
+  # Supply a stable model name across two proposed SQL layouts.
+  blueprint Ticket inheritsFrom Model
+    @text 'title'
+  change Ticket
+  Ticket
+Ticket = version (m) -> m.index title: 1
+limits = settings {}, yes
+
+# Migration planning must distinguish adding an empty column from changing existing records.
+test 'SQL rejects ambiguous changes and defaults requiring backfill', ->
+  # Toggle timestamp metadata while leaving the business fields alone.
+  empty = (stamped) ->
+    # Keep the model name fixed to isolate the timestamp difference.
+    blueprint Receipt inheritsFrom Model
+    Receipt.timestamps() if stamped
+    Receipt
+  adapter = sqlite ':memory:'
+  assert.throws (-> adapter.preview empty(no), empty(yes)), /additive/
+  assert.throws (-> sqlite ':memory:', []), /options/
+  assert.throws (-> identifier 'a'.repeat(64)), /identifiers/
+  # Change only the identifier's case to catch ambiguous SQL names.
+  blueprint ticket inheritsFrom Model
+  assert.throws (-> adapter.bindModels [Ticket, ticket]), /names must differ/
+  assert.throws (-> adapter.preview Ticket, ticket), /additive/
+  base = version -> yes
+  assert.throws (-> adapter.preview Ticket, base), /additive/
+  assert.throws (-> adapter.preview Ticket, Ticket), /additive/
+  # Preview one definition change without opening a live database.
+  change = (define) -> adapter.preview base, version(define)
+  assert.throws (-> change (m) -> m.integer 'rank', default: 2), /additive/
+  assert.throws (-> change (m) -> m.snapshot 'quote', fields: ['rate']), /additive/
+  assert.throws (-> change (m) -> m.text 'Title'), /beyond case/
+  assert.throws (-> change (m) -> m.unique ['title'], where: {title: '\x00'}), /Expected text for title/
+  assert.equal change((m) -> m.boolean 'done').length, 1
+  assert.equal change((m) -> m.email 'email').length, 1
+  waitForIt assert.rejects adapter.migrate(base, Ticket), /persistent/
+
+# Simulate values outside the language's exact integer range and anonymous
+# primary key collisions. Driver text must not escape as the public error.
+test 'SQL validates values in both directions', ->
+  # Use an integer column to exercise decoding beyond the safe numeric range.
+  blueprint Counter inheritsFrom Model
+    @integer 'amount'
+  plan = layout Counter.schema(), yes
+  read = storage plan, -> {fields: [{name: 'amount'}], rows: [['9007199254740993']]}
+  waitForIt assert.rejects read.one({}), /outside/
+  waitForIt assert.rejects read.one({_id: '\x00'}), /zero byte/
+  # Simulate PostgreSQL's unique violation without disclosing the driver detail.
+  clash = -> panic Object.assign(make Error('details'), {code: '23505'})
+  write = storage plan, clash
+  waitForIt assert.rejects write.insert({}), {code: 11000, fields: ['_id']}
+
+# A queued failure poisons the transaction even if the callback catches it.
+# A detached operation must drain before rollback releases the connection.
+test 'transactions reject work after failure and detect missing awaits', ->
+  events = []
+  # Respond to the particular SQL statement so transaction order remains observable.
+  query = (sql) ->
+    events.push sql
+    panic make Error 'broken' if sql is 'bad'
+    if sql is 'slow' then require('node:timers/promises').setTimeout(20) otherwise []
+  db = {run: query, borrow: (work) -> work query, (-> yes)}
+  session = sessionFor(limits, yes) db
+  monitor = channel 'wardell.sql.duration'
+  samples = []
+  # Collect diagnostics to check their contents after the operation settles.
+  capture = (event) -> samples.push event
+  monitor.subscribe capture
+  attempt
+    waitForIt session.run 'read', [], yes
+    assert.equal samples[0].read, yes
+  regardless
+    monitor.unsubscribe capture
+  failed = session.transaction ->
+    results = waitForIt Promise.allSettled [session.run('bad'), session.run('later')]
+    assert.deepEqual _.pluck(results, 'status'), ['rejected', 'rejected']
+  waitForIt assert.rejects failed, /broken/
+  assert.ok not events.includes 'later'
+  pending = nothing
+  unchecked = session.transaction ->
+    pending = Promise.allSettled [session.run('slow'), session.run('extra')]
+    yes
+  waitForIt assert.rejects unchecked, /Await each/
+  assert.match (waitForIt pending)[1].reason.message, /ended/
+  assert.equal events.at(-1), 'ROLLBACK'
+  bounded = sessionFor(settings({maxQueue: 0}, yes), yes) db
+  flooded = bounded.transaction ->
+    waitForIt Promise.allSettled [bounded.run('one'), bounded.run('two')]
+  waitForIt assert.rejects flooded, /unavailable/
+
+# Close during open must settle regardless of whether startup succeeds.
+test 'SQL lifecycle and bounded statement cache', (t) ->
+  file = fs.mkdtempSync join(tmpdir(), 'wd-db-')
+  t.after -> fs.rmSync file, {recursive: yes, force: yes}
+  adapter = sqlite ':memory:'
+  db = adapter.bindModels [Ticket]
+  assert.equal db.ready(), no
+  assert.throws (-> db.transaction -> 1), /Connect/
+  opening = db.connect()
+  closing = db.close()
+  waitForIt assert.rejects db.connect(), /closing/
+  waitForIt Promise.all [opening, closing]
+  bad = sqlite(file).bindModels []
+  waitForIt Promise.all [assert.rejects(bad.connect()), bad.close()]
+  blank = sqlite join(file, 'empty.sqlite')
+  waitForIt assert.rejects blank.migrate(version(-> yes), Ticket), /Incompatible/
+  worker = waitForIt require('../dist/sqlite').open ':memory:', [], busyTimeoutMs: 100
+  attempt
+    forEvery n in [0..129]
+      [row] = waitForIt worker.run "SELECT #{n} AS amount", [], yes
+      assert.equal row.amount, n
+  regardless
+    waitForIt worker.close()
+  waitForIt assert.rejects worker.run('SELECT 1'), /unavailable/
+
+# Only intercept the requested optional driver during this test. Restore
+# Node's resolver before the next test starts.
+driver = (t, name, supply) ->
+  previous = Module._load
+  t.mock.method Module, '_load', (id, parent, main) ->
+    return supply() if id is name
+    previous id, parent, main
+
+# Distinguish a missing optional package from a driver that fails during initialization.
+test 'optional drivers report absence and retain internal load errors', (t) ->
+  code = 'MODULE_NOT_FOUND'
+  # Throw the selected module error code through the intercepted loader.
+  fail = -> panic Object.assign(make Error('load failed'), {code})
+  driver t, 'pg', fail
+  driver t, 'mongodb', fail
+  # Trigger lazy MongoDB binding without contacting an external database.
+  loadMongo = -> mongo('mongodb://localhost/test').bindModels []
+  assert.throws loadMongo, /optional mongodb/
+  waitForIt assert.rejects pg.open('', [], limits), /optional pg/
+  code = 'LOAD_ERROR'
+  assert.throws loadMongo, /load failed/
+  waitForIt assert.rejects pg.open('', [], limits), /load failed/
+
+# Exercise startup and duplicate handling even when the driver omits index names.
+test 'MongoDB failed open and duplicate without key metadata', (t) ->
+  handles = 0
+  invalid = yes
+  # Stand in for the Mongo client so initialization and writes can fail independently.
+  blueprint Pool
+    # Create an isolated driver instance for each attempted connection.
+    constructor: ->
+      panic make Error 'config' if invalid
+    # Allow the handshake to succeed before testing later failures.
+    connect: -> yes
+    # Allow cleanup after a simulated database failure.
+    close: -> yes
+    # Provide only the database methods used by the storage adapter.
+    db: ->
+      # Omit the duplicate key pattern deliberately to test the fallback error.
+      insertOne = -> panic Object.assign(make Error('duplicate'), {code: 11000})
+      # Supply the simulated collection when the adapter asks for its table.
+      collection: ->
+        handles += 1
+        {insertOne, createIndex: -> yes}
+  driver t, 'mongodb', -> MongoClient: Pool
+  db = mongo('mongodb://localhost/test').bindModels [Ticket]
+  assert.equal (waitForIt db.ready()), no
+  opening = assert.rejects db.connect(), /settings/
+  closing = db.close()
+  waitForIt assert.rejects db.connect(), /closing/
+  waitForIt Promise.all [opening, closing]
+  invalid = no
+  waitForIt Promise.all [db.connect(), db.close()]
+  waitForIt db.connect()
+  waitForIt assert.rejects db.tables.get(Ticket).create({title: 'a'}), {code: 11000, fields: []}
+  assert.equal handles, 2
+  waitForIt db.close()
+
+# Bound prepared statements without retaining parameters, renaming queries
+# mid-session, or preparing transaction commands and readiness probes.
+test 'PostgreSQL reuses statement names only for matching SQL', (t) ->
+  calls = []
+  client = make EventEmitter()
+  # Return the mock connection without clearing its statement cache.
+  client.release = -> yes
+  # Capture the prepared statement name and SQL across repeated executions.
+  client.query = (sql, values) ->
+    calls.push [sql, values]
+    {rows: []}
+  # Expose pool events and a deterministic client for statement reuse tests.
+  blueprint Pool inheritsFrom EventEmitter
+    # Return the same client so its statement cache survives multiple borrows.
+    connect: -> client
+    # Finish the mock pool without any actual open sockets.
+    end: -> yes
+  driver t, 'pg', -> {Pool}
+  assert.throws (-> settings {statementLimit: 513}, yes), /Invalid SQL/
+  assert.throws (-> settings {statementLimit: 2}, no), /Invalid SQL/
+  db = waitForIt pg.open '', [], settings({statementLimit: 2}, yes)
+  calls.length = 0
+  sql = 'SELECT $1::text AS title'
+  waitForIt db.run sql, ['A'], yes
+  waitForIt db.run 'SELECT $1::int', [1], yes
+  waitForIt db.run 'SELECT $1::boolean', [yes], yes
+  waitForIt db.run sql, ['B'], yes
+  waitForIt db.run 'SELECT 1', [], yes
+  waitForIt db.borrow (query) ->
+    waitForIt query 'BEGIN'
+    waitForIt query 'ROLLBACK'
+  assert.deepEqual calls[0][0], {name: 'wardell_0', text: sql, values: ['A']}
+  assert.equal calls[1][0].name, 'wardell_1'
+  assert.deepEqual calls[2][0], {text: 'SELECT $1::boolean', values: [yes]}
+  assert.deepEqual calls[3][0], {name: 'wardell_0', text: sql, values: ['B']}
+  assert.deepEqual calls[4][0], {text: 'SELECT 1', values: []}
+  assert.deepEqual calls[5][0], {text: 'BEGIN', values: missing}
+  assert.deepEqual calls[6][0], {text: 'ROLLBACK', values: missing}
+  waitForIt db.close()
+  proxy = waitForIt pg.open '', [], settings({statementLimit: 0}, yes)
+  waitForIt proxy.run sql, ['C'], yes
+  assert.deepEqual calls.at(-1)[0], {text: sql, values: ['C']}
+  waitForIt proxy.close()
+
+# Broken pool leases must never be returned for use by the next customer.
+test 'PostgreSQL startup loss, missing migration and connection disposal', (t) ->
+  mode = 'offline'
+  discarded = []
+  client = make EventEmitter()
+  # Remember whether the pool was asked to destroy a broken client.
+  client.release = (lost) -> discarded.push lost
+  # Simulate connection loss during startup as well as normal query completion.
+  client.query = (sql) ->
+    client.emit 'error', make Error('lost') if mode is 'lost'
+    rows: []
+  pool = nothing
+  # Simulate connection loss separately from a failed initial borrow.
+  blueprint Pool inheritsFrom EventEmitter
+    # Retain the constructed pool so the test can emit driver events.
+    constructor: ->
+      pool = this
+    # Switch between a rejected first connection and a working client.
+    connect: ->
+      panic make Error 'offline' if mode is 'offline'
+      client
+    # Let shutdown complete even when the connection attempt failed.
+    end: -> yes
+  driver t, 'pg', -> {Pool}
+  # Exercise a fresh PostgreSQL open for every simulated outage mode.
+  open = -> pg.open '', [], limits
+  waitForIt assert.rejects open(), /Could not connect/
+  mode = 'lost'
+  waitForIt assert.rejects open(), /unavailable/
+  assert.equal discarded.at(-1), yes
+  mode = 'ok'
+  plan = layout Ticket.schema(), yes
+  plan.old = plan
+  waitForIt assert.rejects pg.open('', [plan], limits), /Incompatible/
+  db = waitForIt open()
+  notices = []
+  t.mock.method process, 'emitWarning', (message) -> notices.push message
+  pool.emit 'error', make Error 'idle'
+  assert.match notices[0], /idle PostgreSQL/
+  # Report a reset by its socket code so disposal does not rely on one message.
+  client.query = -> panic Object.assign(make Error('reset'), {code: 'ECONNRESET'})
+  waitForIt assert.rejects db.run('select 1'), /unavailable/
+  # Simulate a driver that reports termination only through the error message.
+  client.query = -> panic make Error 'Connection terminated'
+  waitForIt assert.rejects db.run('select 1'), /unavailable/
+  assert.equal discarded.at(-1), yes
+  waitForIt db.close()
+
+# Exercise the real worker bootstrap with controlled PRAGMA outcomes.
+# A first busy reply is retryable. A different error closes the handle.
+test 'WAL initialization retries only lock contention', (t) ->
+  calls = 0
+  closed = no
+  # Stub SQLite initialization so lock errors can be repeated deterministically.
+  blueprint Database
+    # Intercept startup SQL to distinguish WAL contention from fatal setup errors.
+    exec: (sql) ->
+      return unless sql.includes 'journal_mode'
+      calls += 1
+      errcode = if calls is 1 then 5 otherwise 10
+      panic Object.assign(make Error('pragma'), {errcode})
+    # Record whether the adapter released the failed database handle.
+    close: -> closed = yes
+  driver t, 'node:worker_threads', -> workerData: {filename: ':memory:', plans: []}
+  driver t, 'node:sqlite', -> DatabaseSync: Database
+  assert.throws (-> require '../dist/sqlite-worker'), errcode: 10
+  assert.equal calls, 2
+  assert.ok closed
+
+# The parent should ignore a delayed response for a completed operation.
+# A discarded lease terminates its worker and rejects pending queries.
+test 'worker discard settles pending operations', (t) ->
+  loader = require.resolve '../dist/sqlite'
+  original = require.cache[loader]
+  thanos require.cache[loader]
+  t.after -> require.cache[loader] = original
+  instance = nothing
+  # Simulate a worker that accepts a message but never returns a query result.
+  blueprint Worker inheritsFrom EventEmitter
+    # Arrange worker startup independently of real disk access.
+    constructor: ->
+      instance = this
+      queueMicrotask => @emit 'message', {id: 0}
+    # Leave the operation pending until discard settles the waiting caller.
+    postMessage: -> yes
+    # Emit an abnormal exit to exercise cleanup of outstanding requests.
+    terminate: -> @emit 'exit', 1
+  driver t, 'node:worker_threads', -> {Worker}
+  connection = waitForIt require('../dist/sqlite').open ':memory:', [], busyTimeoutMs: 20
+  instance.emit 'message', {id: 0}
+  pending = assert.rejects connection.run('SELECT 1'), /unavailable/
+  connection.borrow (query, discard) -> discard()
+  waitForIt pending
+  waitForIt connection.close()

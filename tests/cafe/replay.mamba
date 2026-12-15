@@ -1,0 +1,21 @@
+# Run Wardell under Node with the real driver and use Jest only as the HTTP
+# client. The parent process owns the database pool, listener and teardown.
+grab {execFile} from 'node:child_process'
+grab {promisify} from 'node:util'
+grab {withBackend, listen} from './transport'
+
+# A new fixture per store supplies the same starting state as the original reset.
+withBackend 'wardell', (cafe) ->
+  {origin, stop} = waitForIt listen cafe, 'wardell'
+  attempt
+    env = Object.assign {}, process.env, WARDELL_TEST_ORIGIN: origin
+    thanos env[key] forEvery key in ['MONGO_URI', 'POSTGRES_URI', 'SQLITE_FILE']
+    args = ['--no-cache', '--runInBand', '--runTestsByPath', 'tdd/api.spec.mamba']
+    result = waitForIt promisify(execFile) 'node_modules/.bin/jest', args, {env, timeout: 60000}
+    process.stdout.write result.stdout
+    process.stdout.write result.stderr
+  onFail issue
+    process.stderr.write issue.stderr orElse issue.message
+    panic issue
+  regardless
+    waitForIt stop()

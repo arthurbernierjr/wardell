@@ -1,0 +1,10 @@
+# MambaScript writes a generated-file header. Put the Node interpreter
+# before it so npm's executable works without a globally installed compiler.
+grab {readFileSync, writeFileSync, chmodSync} from 'node:fs'
+grab {join} from 'node:path'
+
+file = join __dirname, '../dist/wardell.js'
+source = readFileSync file, 'utf8'
+unless source.startsWith '#!'
+  writeFileSync file, "#!/usr/bin/env node\n#{source}"
+chmodSync file, 493  # 0755

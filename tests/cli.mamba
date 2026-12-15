@@ -1,0 +1,245 @@
+# Launch the real compiled CLI. Only disposable directories and generated
+# projects are modified. The reference Goat Cafe stays read-only.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab {spawn, spawnSync} from 'node:child_process'
+grab {once} from 'node:events'
+grab {createInterface} from 'node:readline'
+grab manifest from '../package.json'
+
+root = resolve __dirname, '..'
+cli = join root, manifest.bin.wardell
+cafe = join root, 'spec/goat-cafe'
+settings = Object.assign {}, process.env, NODE_ENV: 'test'
+thanos settings[key] forEvery key in ['MONGO_URI', 'SQLITE_FILE', 'POSTGRES_URI', 'PORT', 'SECRET', 'NODE_TEST_CONTEXT']
+
+# Exercise the public interface and fail loudly when the CLI's status is wrong.
+invoke = (cwd, args, code = 0, extra = {}) ->
+  env = Object.assign {}, settings, extra
+  result = spawnSync process.execPath, [cli].concat(args), {cwd, env, encoding: 'utf8', timeout: 20000}
+  panic result.error if result.error
+  assert.equal result.status, code, result.stdout + result.stderr
+  if code is 0 then result.stdout otherwise result.stderr + result.stdout
+
+# Give every test a path with spaces, exercising argument handling without a shell.
+sandbox = (t) ->
+  cwd = fs.mkdtempSync join(tmpdir(), 'wardell cli ')
+  t.after -> fs.rmSync cwd, recursive: yes, force: yes
+  cwd
+
+# Emulate one installed package without network access. The packaging check
+# separately installs the real tarball in a fresh consumer.
+starter = (t) ->
+  cwd = sandbox t
+  invoke cwd, ['new', 'notes-api']
+  project = join cwd, 'notes-api'
+  scope = join project, 'node_modules/@codecomeup'
+  fs.mkdirSync scope, recursive: yes
+  fs.symlinkSync root, join(scope, 'wardell'), 'dir'
+  project
+
+# Help and usage failures must not evaluate an application or its initializer.
+test 'metadata and invalid arguments do not load the application', (t) ->
+  cwd = sandbox t
+  fs.writeFileSync join(cwd, 'app.mamba'), "panic make Error 'loaded'"
+  assert.equal invoke(cwd, ['--version']).trim(), manifest.version
+  assert.match invoke(cwd, []), /wardell new/
+  assert.match invoke(cwd, ['--help']), /--app/
+  assert.match invoke(cwd, ['--version', 'extra'], 1), /Unexpected/
+  assert.match invoke(cwd, ['test', 'a', 'b'], 1), /Usage/
+  assert.match invoke(cwd, ['deploy'], 1), /Unknown command/
+  assert.match invoke(cwd, ['seed', '--force'], 1), /Unexpected argument/
+  assert.match invoke(cwd, ['start', '--app'], 1), /--app/
+  assert.match invoke(cwd, ['dev', '--app', 'absent.mamba'], 1), /factory/
+  assert.match invoke(cwd, ['routes'], 1), /loaded/
+  fs.writeFileSync join(cwd, 'app.mamba'), 'share 42'
+  assert.match invoke(cwd, ['routes'], 1), /export a factory/
+  forEvery value in ['nothing', '{}']
+    fs.writeFileSync join(cwd, 'app.mamba'), "share -> #{value}"
+    assert.match invoke(cwd, ['routes'], 1), /must return/
+  forEvery file in ['app.mamba', 'broken.mamba']
+    fs.writeFileSync join(cwd, file), 'broken = ('
+  assert.match invoke(cwd, ['check'], 1), /2 files failed/
+
+# A second archived version must never be selected from a newer workspace
+# after a release operator has supplied the pinned Kofu input.
+test 'a mismatched workspace stops verification before packaging', (t) ->
+  cwd = sandbox t
+  fs.mkdirSync join(cwd, 'server')
+  fs.writeFileSync join(cwd, 'server/package.json'), '{"version":"2.0.3"}'
+  forEvery version in ['2.0.2', '2.0.3']
+    fs.writeFileSync join(cwd, version + '.tgz'), ''
+  env = Object.assign {}, settings
+  env[key] = cwd forEvery key in ['GOAT_CAFE_DIR', 'COOKOUT_DIR', 'KOFU_PACKAGES', 'WARDELL_PG_BIN', 'WARDELL_MONGOD']
+  env.KOFU_ARCHIVE = env.MAMBA_ARCHIVE = join cwd, '2.0.2.tgz'
+  command = join root, 'node_modules/.bin/mamba'
+  result = spawnSync command, ['--strict', join(root, 'tools/release.mamba')], {cwd, env, encoding: 'utf8', timeout: 10000}
+  assert.equal result.status, 1
+  assert.match result.stderr, /Kofu workspace version mismatch/
+
+# Create a project once. Refuse existing folders, symlinks and traversal.
+test 'new never replaces an existing path or embeds the checkout', (t) ->
+  cwd = sandbox t
+  instructions = invoke cwd, ['new', 'reading-list']
+  assert.ok instructions.includes '  npm install\n'
+  assert.ok not instructions.includes 'ARCHIVE'
+  project = join cwd, 'reading-list'
+  file = join project, 'app.mamba'
+  fs.writeFileSync file, 'keep'
+  fs.symlinkSync project, join(cwd, 'other'), 'dir'
+  forEvery name in ['reading-list', 'other', '../outside', '.', 'two words', 'a/b', 'nul']
+    invoke cwd, ['new', name], 1
+  assert.equal fs.readFileSync(file, 'utf8'), 'keep'
+  assert.equal fs.existsSync(join(project, '.env')), no
+  assert.equal fs.existsSync(join(project, 'node_modules')), no
+  generated = JSON.parse fs.readFileSync(join(project, 'package.json'), 'utf8')
+  assert.equal generated.private, yes
+  assert.equal generated.version, manifest.version
+  assert.deepEqual generated.dependencies, {'@codecomeup/wardell': manifest.version, mambascript: '^2.0.2'}
+
+# Compilation must inspect a directory without evaluating code or following links.
+test 'check catches every failing file and never executes top-level code', (t) ->
+  cwd = sandbox t
+  fs.writeFileSync join(cwd, 'app.mamba'), "panic make Error 'executed'"
+  fs.mkdirSync join(cwd, 'node_modules')
+  fs.writeFileSync join(cwd, 'node_modules/broken.mamba'), 'oops = ('
+  fs.symlinkSync cwd, join(cwd, 'loop'), 'dir'
+  assert.match invoke(cwd, ['check']), /Checked 1 MambaScript file/
+  fs.writeFileSync join(cwd, 'type.mamba'), "qty :: Number = 'two'"
+  fs.writeFileSync join(cwd, 'syntax.mamba'), 'oops = ('
+  failure = invoke cwd, ['check'], 1
+  assert.match failure, /type\.mamba/
+  assert.match failure, /syntax\.mamba/
+  assert.match failure, /2 files failed/
+  assert.match invoke(cwd, ['check', 'absent'], 1), /Cannot find/
+
+# JSON route inspection is machine-readable. Invalid production configuration
+# must fail before binding, never falling back to a demo cafe.
+test 'Goat Cafe exposes its ten routes and fails closed in production', ->
+  table = JSON.parse invoke(cafe, ['routes', '--json'])
+  assert.equal table.length, 10
+  assert.equal table.filter((route) -> route.authenticated).length, 8
+  assert.deepEqual table[0], {method: 'POST', path: '/api/users', authenticated: no}
+  assert.match invoke(root, ['routes', '--app', 'spec/goat-cafe/app.mamba']), /\/api\/orders\/history  authenticated/
+  assert.match invoke(root, ['routes', '--app', 'spec/goat-cafe/app.mamba']), /no auth group/
+  assert.match invoke(cafe, ['check']), /Checked 17/
+  assert.match invoke(cafe, ['start'], 1, {NODE_ENV: 'production'}), /MONGO_URI/
+  assert.match invoke(cafe, ['seed'], 1, {NODE_ENV: 'production'}), /MONGO_URI/
+  assert.match invoke(cafe, ['seed']), /Goat Cafe menu ready/
+
+# Nested test files run in a test environment. Failures propagate to npm.
+test 'test discovers both suffixes, isolates settings and rejects an empty suite', (t) ->
+  cwd = sandbox t
+  folder = join cwd, 'tests/nested'
+  fs.mkdirSync folder, recursive: yes
+  assert.match invoke(cwd, ['test'], 1), /No .spec.mamba/
+  file = join folder, 'one.test.mamba'
+  fs.writeFileSync file, """
+    grab {test} from 'node:test'
+    grab assert from 'node:assert/strict'
+    # Check that test processes cannot inherit live application credentials.
+    test 'isolated settings', ->
+      assert.equal process.env.NODE_ENV, 'test'
+      forEvery key in ['PORT', 'SECRET', 'MONGO_URI', 'POSTGRES_URI', 'SQLITE_FILE']
+        assert.equal process.env[key], missing
+  """
+  extra = {NODE_ENV: 'production', PORT: '5', SECRET: 'ignore', MONGO_URI: 'ignore', POSTGRES_URI: 'ignore', SQLITE_FILE: 'ignore'}
+  assert.match invoke(cwd, ['test'], 0, extra), /isolated settings/
+  fs.writeFileSync join(folder, 'two.spec.mamba'), "grab {test} from 'node:test'\ntest 'intentional failure', -> panic make Error 'failed'"
+  assert.match invoke(cwd, ['test'], 1), /intentional failure/
+  assert.match invoke(cwd, ['test', file]), /isolated settings/
+
+# A freshly generated project uses no cafe source or implicit local database.
+test 'the generated starter passes strict compilation, routing, seed and HTTP tests', (t) ->
+  cwd = starter t
+  assert.match invoke(cwd, ['check']), /Checked 6/
+  assert.equal JSON.parse(invoke(cwd, ['routes', '--json'])).length, 3
+  assert.match invoke(cwd, ['seed']), /Seed completed/
+  assert.match invoke(cwd, ['test']), /duplicate titles/
+
+# Observe actual startup messages rather than assuming a fixed port or delay.
+# Bound each wait so an invalid app or watch failure cannot hang the suite.
+waitForAddress = (lines) ->
+  timer = nothing
+  deadline = make Promise (resolve, reject) ->
+    timer = setTimeout (-> reject make Error 'No listener appeared within ten seconds'), 10000
+  attempt
+    match = nothing
+    while not match
+      line = waitForIt Promise.race [lines.next(), deadline]
+      panic make Error 'Server stopped before listening' if line.done
+      match = /Wardell listening at (http:\/\/127\.0\.0\.1:\d+)/.exec line.value
+    match[1]
+  regardless
+    clearTimeout timer
+
+# Exercise normal startup and the development watcher's restart and shutdown.
+# A real request after an imported file changes must reflect the changed seed.
+serve = (cwd, command) ->
+  server = spawn process.execPath, [cli, command], {cwd, env: settings, stdio: ['ignore', 'pipe', 'inherit']}
+  closed = once server, 'close'
+  lines = createInterface(input: server.stdout)[Symbol.asyncIterator]()
+  # Read the child output again while waiting for a completed restart.
+  read = ->
+    origin = waitForIt waitForAddress lines
+    response = waitForIt fetch origin + '/api/notes', signal: AbortSignal.timeout 3000
+    assert.equal response.status, 200
+    notes = waitForIt response.json()
+    notes[0].title
+  attempt
+    assert.equal (waitForIt read()), 'Write my first Wardell route'
+    if command is 'dev'
+      file = join cwd, 'database/seed.mamba'
+      text = fs.readFileSync file, 'utf8'
+      fs.writeFileSync file, text.replace('Write my first Wardell route', 'Changed by the watcher')
+      assert.equal (waitForIt read()), 'Changed by the watcher'
+  regardless
+    server.kill 'SIGTERM'
+    [code, signal] = waitForIt closed
+    assert.ok code in [0, 143] or signal is 'SIGTERM'
+
+# Exercise a real dependency edit so a watcher that monitors only the entry file fails.
+test 'start serves the generated API and dev reloads a changed dependency', (t) ->
+  cwd = starter t
+  waitForIt serve cwd, 'start'
+  waitForIt serve cwd, 'dev'
+
+# The optional starter must remain inspectable without a Kofu installation.
+test 'new --kofu emits a portable project and only requires builds at startup', (t) ->
+  cwd = sandbox t
+  invoke cwd, ['new', 'full-notes', '--kofu']
+  project = join cwd, 'full-notes'
+  scope = join project, 'node_modules/@codecomeup'
+  fs.mkdirSync scope, recursive: yes
+  fs.symlinkSync root, join(scope, 'wardell'), 'dir'
+  generated = JSON.parse fs.readFileSync(join(project, 'package.json'), 'utf8')
+  assert.equal generated.dependencies['@codecomeup/kofu'], '2.0.2'
+  assert.equal generated.dependencies.mambascript, '^2.0.2'
+  assert.equal generated.scripts.build, 'wardell build'
+  assert.match invoke(project, ['check']), /Checked/
+  assert.equal JSON.parse(invoke(project, ['routes', '--json'])).length, 2
+  assert.match invoke(project, ['seed']), /Seed completed/
+  assert.match invoke(project, ['start'], 1), /Missing Kofu build/
+  assert.match invoke(project, ['build', '--bad'], 1), /Usage/
+  assert.match invoke(cwd, ['build'], 1), /Missing main/
+  assert.match invoke(cwd, ['new', 'typo', '--kof'], 1), /Usage/
+  assert.ok not fs.existsSync join(cwd, 'typo')
+
+# Configuration mistakes should fail before opening a listener or starting a seed.
+test 'one page owner per application, with failed starts retryable', (t) ->
+  {application} = require '../dist'
+  root = sandbox t
+  app = application()
+  assert.throws (-> app.kofu context: 'bad'), /context function/
+  assert.equal app.kofu({root}), app
+  assert.throws (-> app.frontend root), /one frontend/
+  assert.throws (-> app.kofu {root}), /one frontend/
+  waitForIt assert.rejects app.start(), /Missing Kofu build/
+  assert.equal app.status(), 'idle'
+  fs.mkdirSync join(root, '.wardell')
+  fs.writeFileSync join(root, '.wardell/current.json'), '"../broken"'
+  waitForIt assert.rejects app.start(), /Invalid Kofu build/
+  waitForIt app.stop()

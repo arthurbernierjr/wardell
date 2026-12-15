@@ -1,0 +1,14 @@
+# One route runs on both sides. Read directly in Wardell's active model
+# scope on the server and use the same controller over HTTP in the browser.
+grab {route} from '@codecomeup/kofu/router'
+grab {Home} from './Home'
+
+# Resolve the initial note list through the route context for first paint.
+load = (input, context) ->
+  return context.list() if context?.list
+  response = waitForIt fetch '/api/notes'
+  panic make Error 'Could not load notes' unless response.ok
+  response.json()
+
+routes = [route '/', Home, {loader: load}]
+share {routes}

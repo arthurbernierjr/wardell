@@ -1,0 +1,61 @@
+# Create a small, standalone Wardell application from the package's own files.
+grab fs from 'node:fs'
+grab path from 'node:path'
+grab manifest from '../package.json'
+
+# Keep generated dependencies tied to the package that made the project.
+# In particular, never copy a checkout path or an npm link into a starter.
+project = (name, fullstack) ->
+  scripts =
+    dev: 'wardell dev'
+    start: 'wardell start'
+    routes: 'wardell routes'
+    check: 'wardell check'
+    seed: 'wardell seed'
+    test: 'wardell test'
+  dependencies =
+    '@codecomeup/wardell': manifest.version
+    mambascript: '^2.0.2'
+  if fullstack
+    scripts.build = 'wardell build'
+    scripts.pretest = 'wardell build'
+    dependencies['@codecomeup/kofu'] = '2.0.2'
+    dependencies.express = manifest.dependencies.express
+  {name, version: manifest.version, private: yes, engines: manifest.engines, scripts, dependencies}
+
+# List every file explicitly. A local build, .env or stray file in the
+# template directory must never silently become part of a new application.
+scaffold = (name, fullstack = no) ->
+  unless typeof name is 'string' and /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name) and name.length <= 100
+    panic make Error 'Use a lowercase project name such as my-notes'
+  if /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test name
+    panic make Error 'Choose a portable directory name such as my-notes'
+  paths = [
+    'app.mamba', 'README.md', 'controllers/notes.mamba', 'models/Note.mamba'
+    'routes/api.mamba', 'database/seed.mamba', 'tests/notes.spec.mamba'
+  ]
+  files = make Map()
+  forEvery file in paths
+    files.set file, fs.readFileSync path.join(__dirname, '../starter', file)
+  if fullstack
+    forEvery file in ['app.mamba', 'README.md', 'main.mamba', 'client.mamba', 'app/Home.mamba', 'app/routes.mamba', 'app/style.css', 'tests/pages.spec.mamba']
+      files.set file, fs.readFileSync path.join(__dirname, '../starter/kofu', file)
+  files.set 'package.json', JSON.stringify(project(name, fullstack), nothing, 2) + '\n'
+  files.set '.gitignore', "node_modules/\n.wardell/\n.env\n.env.*\n*.log\n*.tgz\n*.db\n*.db-*\n*.sqlite\n*.sqlite-*\n*.sqlite3\n*.sqlite3-*\ncoverage/\n"
+  # An exclusive mkdir also refuses existing files, directories and symlinks.
+  attempt
+    fs.mkdirSync name
+  onFail issue
+    panic make Error "Already exists: #{name}. Choose a new directory." if issue.code is 'EEXIST'
+    panic issue
+  fs.mkdirSync path.join(name, 'app') if fullstack
+  forEvery file in paths when path.dirname(file) isnt '.'
+    fs.mkdirSync path.join(name, path.dirname(file))
+  files.forEach (contents, file) ->
+    fs.writeFileSync path.join(name, file), contents, flag: 'wx'
+  present "Created #{name} with Wardell #{manifest.version}"
+  present "  cd #{name}"
+  present '  npm install'
+  present "  npm test\n  npm run dev"
+
+share scaffold

@@ -1,0 +1,12 @@
+# The account blueprint describes public data and a private password. Wardell handles hashing and verification.
+grab {Account} from '@codecomeup/wardell'
+
+# Associate customer credentials with their own order history.
+blueprint User inheritsFrom Account
+  @text 'name', trim: yes, min: 1, max: 100
+  @email 'email', normalize: yes, unique: yes
+  @password 'password'
+  @hasMany 'orders'
+  @timestamps()
+
+share User

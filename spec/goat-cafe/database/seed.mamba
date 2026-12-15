@@ -1,0 +1,15 @@
+# Seed by the stable category and item names. Rerunning the seed updates listed menu prices. It leaves historical orders, accounts and unlisted menu items alone.
+grab Category from '../models/Category.mamba'
+grab Item from '../models/Item.mamba'
+grab menu from './menu.mamba'
+
+# Populate the sample menu and its category references before serving customers.
+seed = ->
+  forEvery [label, rank, dishes] in menu
+    group = waitForIt Category.upsert {name: label}, {sortOrder: rank}
+    forEvery [name, emoji, priceCents] in dishes
+      key = name: name, category: group._id
+      waitForIt Item.upsert key, {emoji, priceCents}
+  present 'Goat Cafe menu ready.'
+
+share seed

@@ -1,0 +1,3 @@
+# Run after compilation and before npm creates the distribution archive.
+grab {inventory} from './inventory'
+inventory()

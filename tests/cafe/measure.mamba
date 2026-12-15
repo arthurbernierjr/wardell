@@ -1,0 +1,214 @@
+# Matched, alternating HTTP batches compare the reference Express handler and Wardell controller.
+# This client and server share one Node process. Do not extrapolate to a fleet.
+grab assert from 'node:assert/strict'
+grab {performance} from 'node:perf_hooks'
+grab {randomUUID} from 'node:crypto'
+grab {sustain} from './sustain'
+grab {withBackend, listen} from './transport'
+
+workers = 6
+perWorker = 100
+rounds = 6
+
+# Sign up one isolated customer before measuring authenticated reads.
+account = (origin) ->
+  user = name: 'Ari', email: "#{randomUUID()}@example.com", password: randomUUID()
+  headers = {'content-type': 'application/json'}
+  response = waitForIt fetch origin + '/api/users', {method: 'POST', headers, body: JSON.stringify(user)}
+  assert.equal response.status, 200
+  response.json()
+
+# Before timing, verify the full menu and put a burger into each customer's cart.
+prepare = (origin) ->
+  token = waitForIt account origin
+  headers = Authorization: "Bearer #{token}"
+  response = waitForIt fetch origin + '/api/items', {headers}
+  assert.equal response.status, 200
+  items = waitForIt response.json()
+  menu = items.map (item) -> [item.name, item.emoji, item.price, item.category.name, item.category.sortOrder]
+  itemId = items[0]._id
+  added = waitForIt fetch origin + '/api/orders/cart/items/' + itemId, {method: 'POST', headers}
+  assert.equal added.status, 200
+  assert.equal (waitForIt added.json()).totalQty, 1
+  {origin, headers, itemId, menu}
+
+# Consume and verify every body. Reads use six workers. Writes alternate
+# quantities serially so both apps must return the exact last edit.
+measure = (client, count, writing) ->
+  {origin, headers, itemId} = client
+  concurrency = if writing then 1 otherwise workers
+  times = []
+  # Process a share of the queue without opening one worker per request.
+  worker = ->
+    forEvery i in [0...count]
+      start = performance.now()
+      if writing
+        newQty = if i % 2 is 0 then 2 otherwise 1
+        options =
+          method: 'PUT'
+          headers: Object.assign {}, headers, {'content-type': 'application/json'}
+          body: JSON.stringify {itemId, newQty}
+        response = waitForIt fetch origin + '/api/orders/cart/qty', options
+      otherwise
+        response = waitForIt fetch origin + '/api/items', {headers}
+      body = waitForIt response.json()
+      times.push performance.now() - start
+      assert.equal response.status, 200
+      if writing
+        assert.equal body.totalQty, newQty
+        assert.equal body.orderTotal, newQty * 5.95
+      otherwise
+        assert.equal body.length, 22
+        assert.equal body[0].name, 'Hamburger'
+    return
+  start = performance.now()
+  waitForIt Promise.all (worker() forEvery i in [0...concurrency])
+  duration = performance.now() - start
+  assert.equal times.length, concurrency * count
+  times.sort (a, b) -> a - b
+  rate: times.length * 1000 / duration
+  p95: times[Math.ceil(times.length * 0.95) - 1]
+
+# Average the two middle values after sorting the six repeated samples.
+median = (samples, key) ->
+  values = _.pluck samples, key
+  values.sort (a, b) -> a - b
+  mid = values.length / 2
+  (values[mid - 1] + values[mid]) / 2
+
+# Alternate which app runs first in each measured round, excluding warmup.
+compare = (clients, writing) ->
+  results = express: [], wardell: []
+  forEvery mode in ['express', 'wardell']
+    waitForIt measure clients[mode], 40, writing
+  forEvery i in [0...rounds]
+    order = if i % 2 is 0 then ['express', 'wardell'] otherwise ['wardell', 'express']
+    forEvery mode in order
+      batch = waitForIt measure clients[mode], perWorker, writing
+      results[mode].push batch
+  workload = if writing then 'serial cart quantity edits' otherwise 'concurrent menu reads'
+  count = if writing then perWorker otherwise perWorker * workers
+  present "#{rounds} alternating rounds of #{count} #{workload} per listener"
+  forEvery mode in ['express', 'wardell']
+    rate = Math.round median results[mode], 'rate'
+    p95 = median(results[mode], 'p95').toFixed 2
+    present "#{mode} median #{rate} req/s · median batch p95 #{p95} ms"
+  ratio = median(results.wardell, 'rate') / median(results.express, 'rate')
+  present "Wardell vs Express throughput #{((ratio - 1) * 100).toFixed 1}%"
+
+# Time one real signup and one login separately. Verify each token through
+# the protected expiry route outside the timed interval. Never log credentials.
+credentials = (origin) ->
+  email = "#{randomUUID()}@example.com"
+  password = randomUUID()
+  # Send the benchmark's JSON payload through the same transport on both servers.
+  post = (path, data) ->
+    headers = {'content-type': 'application/json'}
+    body = JSON.stringify data
+    start = performance.now()
+    response = waitForIt fetch origin + path, {method: 'POST', headers, body}
+    assert.equal response.status, 200
+    token = waitForIt response.json()
+    elapsed = performance.now() - start
+    assert.equal typeof token, 'string'
+    verify = waitForIt fetch origin + '/api/users/check-token', headers: {authorization: "Bearer #{token}"}
+    assert.equal verify.status, 200
+    assert.ok Date.parse(waitForIt verify.json()) > Date.now()
+    elapsed
+  signup = waitForIt post '/api/users', {name: 'Ari', email, password}
+  login = waitForIt post '/api/users/login', {email, password}
+  {signup, login}
+
+# These are application latencies. The original cafe and Wardell deliberately
+# use different bcrypt costs, so these are not isolated framework overheads.
+compareAuth = (clients) ->
+  results = express: [], wardell: []
+  forEvery mode in ['express', 'wardell']
+    waitForIt credentials clients[mode].origin
+  forEvery i in [0...rounds]
+    order = if i % 2 is 0 then ['express', 'wardell'] otherwise ['wardell', 'express']
+    forEvery mode in order
+      pair = waitForIt credentials clients[mode].origin
+      results[mode].push pair
+  present "#{rounds} alternating signup and login pairs per listener"
+  forEvery mode in ['express', 'wardell']
+    signup = median(results[mode], 'signup').toFixed 2
+    login = median(results[mode], 'login').toFixed 2
+    present "#{mode} median signup #{signup} ms · login #{login} ms"
+
+# Measure a separate public SSR request. A JSON route or empty static
+# shell would do different work, so neither is an equivalent comparison.
+measurePage = (origin) ->
+  # Wait for the entire batch before measuring the next sample.
+  batch = (count) ->
+    times = []
+    # Claim each remaining operation once while other workers await responses.
+    worker = ->
+      forEvery i in [0...count]
+        start = performance.now()
+        response = waitForIt fetch origin, headers: {Accept: 'text/html'}
+        html = waitForIt response.text()
+        times.push performance.now() - start
+        assert.equal response.status, 200
+        assert.ok html.includes('data-auth-toggle') and html.includes('id="kofu-data"')
+      return
+    begin = performance.now()
+    waitForIt Promise.all (worker() forEvery i in [0...workers])
+    duration = performance.now() - begin
+    times.sort (a, b) -> a - b
+    rate: times.length * 1000 / duration
+    p95: times[Math.ceil(times.length * 0.95) - 1]
+  waitForIt batch 10
+  samples = []
+  forEvery i in [0...rounds]
+    samples.push waitForIt batch perWorker
+  present "Wardell + Kofu SSR median #{median(samples, 'rate').toFixed 0} req/s · p95 #{median(samples, 'p95').toFixed 2} ms"
+
+# Use the same authenticated workload and six medians for stores
+# without an original Express adapter. Check the menu before measuring.
+standalone = (cafe) ->
+  server = waitForIt listen cafe, 'wardell'
+  attempt
+    client = waitForIt prepare server.origin
+    assert.equal client.menu.length, 22
+    forEvery writing in [no, yes]
+      waitForIt measure client, 40, writing
+      samples = []
+      forEvery i in [0...rounds]
+        samples.push waitForIt measure client, perWorker, writing
+      action = if writing then 'cart' otherwise 'menu'
+      rate = Math.round median samples, 'rate'
+      p95 = median(samples, 'p95').toFixed 2
+      present "wardell #{action} median #{rate} req/s · median batch p95 #{p95} ms"
+    waitForIt credentials server.origin
+    pairs = []
+    forEvery i in [0...rounds]
+      pairs.push waitForIt credentials server.origin
+    present "wardell median signup #{median(pairs, 'signup').toFixed 2} ms · login #{median(pairs, 'login').toFixed 2} ms"
+    waitForIt measurePage server.origin if process.env.WARDELL_KOFU
+    waitForIt sustain server.origin, prepare
+  regardless
+    waitForIt server.stop()
+
+# Each listener owns independent records, credentials and request IDs.
+sqlStore = process.env.POSTGRES_URI or process.env.SQLITE_FILE
+mode = if sqlStore then 'wardell' otherwise 'both'
+withBackend mode, (cafe) ->
+  return standalone cafe if sqlStore
+  direct = waitForIt listen cafe, 'express'
+  attempt
+    wardell = waitForIt listen cafe, 'wardell'
+    attempt
+      clients = {}
+      clients.express = waitForIt prepare direct.origin
+      clients.wardell = waitForIt prepare wardell.origin
+      assert.deepEqual clients.wardell.menu, clients.express.menu
+      waitForIt compare clients, no
+      waitForIt compare clients, yes
+      waitForIt compareAuth clients
+      waitForIt measurePage wardell.origin if process.env.WARDELL_KOFU
+      waitForIt sustain wardell.origin, prepare
+    regardless
+      waitForIt wardell.stop()
+  regardless
+    waitForIt direct.stop()

@@ -1,0 +1,208 @@
+# Exercise the published testing entry point against real Wardell listeners.
+# No helpers here reach into Express internals or connect to an external host.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {application, reply} from '@codecomeup/wardell'
+grab {client} from '@codecomeup/wardell/testing'
+
+# Register cleanup before a test can fail. Explicit close calls below also
+# prove teardown remains safe when the test runner repeats it.
+open = (t, app, options) ->
+  http = waitForIt client app, options
+  t.after -> http.close()
+  http
+
+# Production binding settings must not apply to tests, even when the requested
+# port belongs to another application.
+test 'each client starts a fresh loopback listener and runs the real middleware', (t) ->
+  neighbor = application()
+  t.after -> neighbor.stop()
+  address = waitForIt neighbor.start()
+  app = application host: '0.0.0.0', port: address.port
+  app.use (req, res, next) ->
+    res.locals.note = 'from middleware'
+    next()
+  app.get '/dishes/:id', (ctx) ->
+    note: ctx.state.note
+    id: ctx.params.id
+    sides: ctx.query.side
+    host: ctx.request.socket.localAddress
+    port: ctx.request.socket.localPort
+  http = waitForIt open t, app
+  proof = waitForIt http.get('/dishes/42?side=fries&side=slaw').expect 200
+  assert.equal proof.note, 'from middleware'
+  assert.equal proof.id, '42'
+  assert.deepEqual proof.sides, ['fries', 'slaw']
+  assert.equal proof.host, '127.0.0.1'
+  assert.notEqual proof.port, address.port
+  assert.deepEqual (waitForIt http.get('/_wardell/ready').expect 200), ready: yes
+  waitForIt http.close()
+  assert.equal app.status(), 'idle'
+  assert.equal neighbor.status(), 'listening'
+
+# One request may have multiple observers. All must see the same result
+# and an independent decoded copy, even for a non-idempotent route.
+test 'lazy request snapshots JSON and sends a write exactly once', (t) ->
+  app = application()
+  calls = 0
+  app.post '/count', (ctx) ->
+    calls += 1
+    ctx.response.set 'X-Counter', String(calls)
+    reply 201, ctx.request.body
+  http = waitForIt open t, app
+  body = cart: {qty: 3}
+  posted = http.post '/count', body
+  body.cart.qty = 4
+  waitForIt assert.rejects posted.expect('201'), /HTTP status/
+  assert.equal calls, 0
+  [code, result, record] = waitForIt Promise.all [posted.status(), posted.expect(201), posted.response()]
+  assert.equal code, 201
+  assert.equal record.status, 201
+  assert.equal result.cart.qty, 3
+  result.cart.qty = 99
+  record.headers.set 'x-counter', 'edited'
+  again = waitForIt posted.response()
+  assert.equal again.body.cart.qty, 3
+  assert.equal again.headers.get('x-counter'), '1'
+  assert.equal calls, 1
+
+# No token can escape into the guest or a different authenticated view.
+test 'anonymous and bearer views are independent during concurrent requests', (t) ->
+  app = application()
+  app.get '/who', (ctx) -> ctx.headers.authorization or 'guest'
+  http = waitForIt open t, app
+  ann = http.bearer 'a.b.c'
+  bob = ann.bearer 'second'
+  # Reuse the identity route across anonymous and signed-in views.
+  who = (user) -> user.get('/who').expect 200
+  results = waitForIt Promise.all [who(ann), who(bob), who(http), who(ann)]
+  assert.deepEqual results, ['Bearer a.b.c', 'Bearer second', 'guest', 'Bearer a.b.c']
+  forEvery token in ['', 'Bearer abc', 'abc def', "abc\nx", 42]
+    assert.throws (-> http.bearer token), /token/
+
+# Routes cover every verb that Wardell exposes, including responses without
+# content. An empty response differs from an explicit JSON null.
+test 'verbs, response types and empty bodies preserve the HTTP contract', (t) ->
+  app = application()
+  app.head '/test', -> reply 202, 'hidden'
+  app.get '/test', -> nothing
+  app.put '/test', (ctx) -> ctx.request.body
+  app.patch '/test', -> no
+  app.delete '/test', -> missing
+  app.options '/test', -> ['GET', 'PUT']
+  app.get '/text', (ctx) -> ctx.response.type('text/plain').send 'menu'
+  app.get '/bytes', (ctx) -> ctx.response.send Buffer.from [0, 255]
+  app.get '/problem', (ctx) -> ctx.response.type('application/problem+json').send '{"title":"empty"}'
+  http = waitForIt open t, app
+  assert.equal (waitForIt http.head('/test').expect 202), missing
+  assert.equal (waitForIt http.get('/test').expect 200), nothing
+  assert.deepEqual (waitForIt http.put('/test', [0]).expect 200), [0]
+  assert.equal (waitForIt http.patch('/test').expect 200), no
+  assert.equal (waitForIt http.delete('/test').expect 204), missing
+  assert.deepEqual (waitForIt http.options('/test').expect 200), ['GET', 'PUT']
+  assert.equal (waitForIt http.get('/text').expect 200), 'menu'
+  assert.deepEqual (waitForIt http.get('/bytes').expect 200), Buffer.from [0, 255]
+  assert.deepEqual (waitForIt http.get('/problem').expect 200), title: 'empty'
+
+# Test the redirect itself and ensure the client never visits its destination.
+test 'only local paths are accepted and redirects remain visible', (t) ->
+  app = application()
+  visits = 0
+  app.get '/moved', (ctx) -> ctx.response.redirect '/after'
+  app.get '/after', ->
+    visits += 1
+    'after'
+  http = waitForIt open t, app
+  forEvery path in ['http://example.org', '//example.org', '/\\other', 'relative', '/x#fragment', "/a\nb"]
+    assert.throws (-> http.get path), /local request path/
+  assert.throws (-> http.get '/a', {}), /body/
+  response = waitForIt http.bearer('ann').get('/moved').response()
+  assert.equal response.status, 302
+  assert.equal response.headers.get('location'), '/after'
+  assert.equal visits, 0
+
+# Failure reports identify the operation and status. Submitted data, query
+# strings, bearer credentials and private response details stay out of logs.
+test 'assertions omit query and payload data and distinguish bad JSON', (t) ->
+  app = application()
+  app.post '/customer', -> reply 409, msg: 'private'
+  app.get '/invalid', (ctx) -> ctx.response.type('application/json').send 'private'
+  http = waitForIt open t, app
+  edit = http.bearer('private').post '/customer?token=private', password: 'private'
+  waitForIt assert.rejects edit.expect(201), (issue) ->
+    assert.equal issue.code, 'ERR_ASSERTION'
+    assert.equal issue.message.split('\n')[0], 'POST /customer expected 201, received 409'
+    assert.ok not issue.message.includes 'private'
+    yes
+  bad = http.get '/invalid'
+  assert.equal (waitForIt bad.status()), 200
+  waitForIt assert.rejects bad.expect(200), (issue) -> issue.message is 'GET /invalid returned invalid JSON'
+
+# Invalid options and attempts to claim an active listener must leave it alone.
+test 'opening a client validates options and exclusive ownership before running setup', (t) ->
+  app = application()
+  waitForIt assert.rejects client({}), /Wardell application/
+  waitForIt assert.rejects client(app, {timeoutMs: 0}), /timeoutMs/
+  waitForIt assert.rejects client(app, {timeout: 50}), /Unknown/
+  assert.equal app.status(), 'idle'
+  first = client app
+  waitForIt assert.rejects client(app), /idle/
+  http = waitForIt first
+  t.after -> http.close()
+  waitForIt assert.rejects client(app), /idle/
+  assert.equal app.status(), 'listening'
+
+# A client must not close or send traffic to a subsequent bind on the same app.
+test 'a stale client cannot take over a restarted application', (t) ->
+  app = application()
+  old = waitForIt open t, app
+  waitForIt app.stop()
+  fresh = waitForIt open t, app
+  waitForIt assert.rejects old.get('/_wardell/live').status(), /closed/
+  waitForIt old.close()
+  assert.deepEqual (waitForIt fresh.get('/_wardell/live').expect 200), live: yes
+
+# Release the response only after close has begun. New requests must fail
+# immediately while work already submitted can finish normally.
+test 'teardown waits for in-flight requests and closes all views once', (t) ->
+  app = application()
+  gate = Promise.withResolvers()
+  started = Promise.withResolvers()
+  app.get '/slow', ->
+    started.resolve()
+    gate.promise
+  http = waitForIt open t, app
+  ann = http.bearer 'ann'
+  pending = ann.get('/slow').expect 200
+  waitForIt started.promise
+  ending = http.close()
+  assert.equal ann.close(), ending
+  waitForIt assert.rejects ann.get('/slow').status(), /closed/
+  gate.resolve 'done'
+  assert.equal (waitForIt pending), 'done'
+  waitForIt ending
+  assert.equal app.status(), 'idle'
+
+# A timeout covers an unfinished body as well as the initial connection.
+test 'a stalled response cannot block cleanup indefinitely', (t) ->
+  app = application()
+  app.get '/stall', (ctx) -> ctx.response.write 'pending'
+  http = waitForIt open t, app, timeoutMs: 100
+  waitForIt assert.rejects http.get('/stall').status(), (issue) -> issue.name in ['TimeoutError', 'AbortError']
+  waitForIt http.close()
+  assert.equal app.status(), 'idle'
+
+# A rejected boot seed should release its bind and allow a clean retry.
+test 'failed app setup is reported to the test and can be retried', (t) ->
+  app = application()
+  attempts = 0
+  # Fail the first boot only so the same application must be able to restart.
+  prepare = ->
+    attempts += 1
+    panic make Error 'setup failed' if attempts is 1
+  app.seed prepare, onBoot: yes
+  waitForIt assert.rejects client(app), /setup failed/
+  assert.equal app.status(), 'idle'
+  http = waitForIt open t, app
+  assert.equal (waitForIt http.get('/_wardell/live').status()), 200
+  assert.equal attempts, 2

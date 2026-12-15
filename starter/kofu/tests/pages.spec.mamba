@@ -1,0 +1,26 @@
+# Exercise the page and JSON endpoints together on one disposable listener.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {client} from '@codecomeup/wardell/testing'
+grab createApp from '../app.mamba'
+
+# The next page request must reflect the write even without a browser.
+test 'public titles appear as text in server HTML and hydration data', (t) ->
+  http = waitForIt client createApp NODE_ENV: 'test'
+  t.after -> http.close()
+  title = 'Read <chapter> & discuss'
+  waitForIt http.post('/api/notes', {title}).expect 201
+  html = waitForIt http.get('/').expect 200
+  assert.match html, /<li>Read &lt;chapter&gt; &amp; discuss<\/li>/
+  snapshot = /id="kofu-data">([^<]+)<\/script>/.exec html
+  assert.deepEqual JSON.parse(snapshot[1]).data, waitForIt http.get('/api/notes').expect 200
+
+# Keep only the browser bundle and its stylesheet public.
+test 'unknown API routes and private build files stay out of page routing', (t) ->
+  http = waitForIt client createApp NODE_ENV: 'test'
+  t.after -> http.close()
+  forEvery file in ['/client.js', '/client.css']
+    waitForIt http.head(file).expect 200
+  forEvery path in ['/api/unknown', '/_wardell/unknown', '/_kofu/actions', '/main.js', '/client.js.map', '/manifest.json', '/.wardell/current.json']
+    assert.deepEqual (waitForIt http.get(path).expect 404), msg: 'Not found'
+  waitForIt http.post('/', {}).expect 404

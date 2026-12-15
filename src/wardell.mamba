@@ -1,0 +1,63 @@
+# npm executable. Validate every argument before loading application code.
+grab {check, runTests, applicationCommand} from './commands'
+grab scaffold from './scaffold'
+grab manifest from '../package.json'
+
+help = """
+  Wardell #{manifest.version}
+
+  wardell new <name>           Create a notes API in a new directory
+  wardell new <name> --kofu    Create a full-stack Kofu and Wardell app
+  wardell build                Bundle Kofu pages and browser assets
+  wardell dev                  Watch and restart the development server
+  wardell start                Start the application using its environment
+  wardell routes [--json]      List explicit routes and authentication
+  wardell seed                 Run the registered seed without listening
+  wardell check [path]         Strictly compile sources without running them
+  wardell test [path]          Run .spec.mamba and .test.mamba files in tests/
+
+  dev, start, routes and seed accept --app <file.mamba> (default app.mamba).
+  wardell --version            Print the installed Wardell version
+"""
+
+# Treat unknown flags as errors, particularly on commands that write data.
+run = (args) ->
+  command = args.shift()
+  unless command
+    present help
+    return
+  if command in ['--help', '-h', 'help', '--version', '-v']
+    panic make Error 'Unexpected arguments' if args.length
+    present if command in ['--version', '-v'] then manifest.version otherwise help
+    return
+  if command is 'new'
+    fullstack = args.length is 2 and args[1] is '--kofu'
+    panic make Error 'Usage: wardell new <name> [--kofu]' unless fullstack or args.length is 1
+    return scaffold args[0], fullstack
+  if command is 'build'
+    panic make Error 'Usage: wardell build' if args.length
+    return require('./kofu').build()
+  if command in ['check', 'test']
+    if args.length > 1 or args[0]?.startsWith('-')
+      panic make Error "Usage: wardell #{command} [path]"
+    return check(args[0] orElse '.') if command is 'check'
+    return runTests(args[0] orElse 'tests')
+  unless command in ['start', 'dev', 'routes', 'seed']
+    panic make Error "Unknown command #{command}. Run wardell --help."
+  json = no
+  file = missing
+  while args.length
+    flag = args.shift()
+    if flag is '--json' and command is 'routes' and not json
+      json = yes
+    otherwise if flag is '--app' and file is missing
+      file = args.shift()
+      panic make Error 'Use --app <file.mamba>' unless file and not file.startsWith '-'
+    otherwise
+      panic make Error "Unexpected argument #{flag}. Run wardell --help."
+  waitForIt applicationCommand command, file orElse 'app.mamba', json
+
+# Preserve the failing exit code without dumping a stack or the environment.
+run(process.argv.slice 2).catch (issue) ->
+  console.error "Wardell: #{issue.message}"
+  process.exitCode = 1

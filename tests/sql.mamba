@@ -1,0 +1,166 @@
+# Test real engines with two live applications and the original cafe client.
+# Every file, cluster, database and deliberate schema mismatch is disposable.
+grab assert from 'node:assert/strict'
+grab {execFileSync} from 'node:child_process'
+grab fs from 'node:fs'
+grab {tmpdir} from 'node:os'
+grab {join} from 'node:path'
+grab {application, Model, env} from '@codecomeup/wardell'
+grab {configured, postgres, sqlite} from '@codecomeup/wardell/data'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab Order from '../spec/goat-cafe/models/Order.mamba'
+grab {withSQLite, withPostgres} from './cafe/sql'
+grab {exercise, verifyRestart} from './persistence'
+
+# Exercise optional keys, numeric order, boolean predicates and quoted text.
+blueprint Ticket inheritsFrom Model
+  @integer 'rank'
+  @text 'label'
+  @boolean 'open', default: no
+  @unique ['label'], where: {open: yes}
+  @unique ['rank'], where: {label: "O'Brien"}
+
+# Connect an independent inspector to the temporary database only.
+inspector = (settings, work) ->
+  if settings.POSTGRES_URI
+    {Client} = require 'pg'
+    db = make Client connectionString: settings.POSTGRES_URI
+    waitForIt db.connect()
+    attempt
+      waitForIt work (sql) -> (waitForIt db.query sql).rows
+    regardless
+      waitForIt db.end()
+  otherwise
+    {DatabaseSync} = require 'node:sqlite'
+    db = make DatabaseSync settings.SQLITE_FILE
+    attempt
+      waitForIt work (sql) -> db.prepare(sql).all()
+    regardless
+      db.close()
+
+# Seven HTTP cases open eight independent cafes, including the two-app isolation case.
+clientSuite = (settings, root) ->
+  stores = []
+  if settings.POSTGRES_URI
+    waitForIt inspector settings, (query) ->
+      forEvery i in [1..8]
+        waitForIt query "CREATE DATABASE cafe_#{i}"
+        stores.push {POSTGRES_URI: settings.POSTGRES_URI.replace('/postgres?', "/cafe_#{i}?")}
+  otherwise
+    forEvery i in [1..8]
+      stores.push {SQLITE_FILE: join(root, "case-#{i}.sqlite")}
+  list = join root, 'stores.json'
+  fs.writeFileSync list, JSON.stringify stores
+  compiler = join __dirname, '../node_modules/.bin/mamba'
+  file = join __dirname, '../spec/goat-cafe/tests/cafe.spec.mamba'
+  args = [compiler, '--strict', file, '--', "--cafe-test-sql=#{list}"]
+  output = execFileSync process.execPath, args, {encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'inherit']}
+  process.stdout.write output
+  assert.ok output.includes 'Goat Cafe client suite on disposable SQL databases'
+
+# Check selected public columns and batched, nested and inverse relations.
+inspect = (app) ->
+  items = app.collection Item
+  menu = waitForIt items.withRelation('category').select('name', 'category.name').ascending 'name'
+  assert.equal menu.length, 22
+  burger = _.find menu, (row) -> row.name is 'Hamburger'
+  assert.deepEqual burger, name: 'Hamburger', category: {name: 'Sandwiches'}
+  groups = app.collection(Category).withRelation('items', 'items.category')
+  first = waitForIt groups.select('items.category.name').findOne name: 'Sandwiches'
+  assert.equal first.items.length, 3
+  assert.deepEqual first.items[0], category: {name: 'Sandwiches'}
+  assert.deepEqual (waitForIt groups.where({name: 'absent'}).all()), []
+
+# Two absent unique values collide, while an empty string is distinct.
+values = (app) ->
+  tickets = app.collection Ticket
+  waitForIt tickets.create {open: yes, rank: 10}
+  waitForIt assert.rejects tickets.create({open: yes}), code: 11000
+  waitForIt tickets.create {open: yes, rank: 0, label: ''}
+  waitForIt tickets.create {label: "O'Brien", rank: 2}
+  waitForIt assert.rejects tickets.create({label: "O'Brien", rank: 2}), code: 11000
+  waitForIt tickets.create {rank: Number.MAX_SAFE_INTEGER}
+  list = waitForIt tickets.select('rank').ascending 'rank'
+  assert.deepEqual _.pluck(list, 'rank'), [0, 2, 10, Number.MAX_SAFE_INTEGER]
+  assert.equal (waitForIt tickets.findOne label: "O'Brien").open, no
+  assert.equal (waitForIt tickets.where({open: no}).all()).length, 2
+  # Sorting can use an omitted column without including it in the result.
+  assert.deepEqual (waitForIt tickets.select('label').where({open: yes}).ascending 'rank'), [{label: ''}, {}]
+  assert.deepEqual (waitForIt tickets.select('rank').latest 'rank'), [{rank: Number.MAX_SAFE_INTEGER}, {rank: 10}, {rank: 2}, {rank: 0}]
+  assert.throws (-> tickets.where {unknown: 1}), /Invalid query/
+  assert.throws (-> tickets.select 'private'), /Invalid projection/
+
+# Delete one test index to prove that drift prevents a second startup.
+drift = (settings) ->
+  waitForIt inspector settings, (query) ->
+    sql = if settings.POSTGRES_URI then "SELECT indexname AS name FROM pg_indexes WHERE tablename = 'wardell_Ticket'" otherwise "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'wardell_Ticket'"
+    rows = waitForIt query sql
+    entry = _.find rows, (row) -> /^wd_idx_[0-9a-f]+$/.test row.name
+    assert.ok entry
+    waitForIt query "DROP INDEX #{entry.name}"
+  app = application database: configured(env(settings)), models: [Ticket]
+  waitForIt assert.rejects app.start(), /Incompatible SQL schema/
+  assert.equal app.status(), 'idle'
+  waitForIt app.stop()
+
+# Run the same persistence checks for each selected SQL configuration.
+check = (settings, root) ->
+  label = if settings.POSTGRES_URI then 'PostgreSQL' otherwise 'SQLite'
+  present "Verifying #{label}"
+  database = configured env settings
+  # Construct a fresh application without changing the underlying database.
+  build = -> application {database, models: [User, Category, Item, Order, Ticket]}
+  left = build()
+  right = build()
+  attempt
+    waitForIt exercise left, right, label, inspect
+    waitForIt left.connect()
+    waitForIt values left
+  regardless
+    waitForIt Promise.all [left.stop(), right.stop()]
+  # Exercise opt-in named statements with real array rows and reordered
+  # projections. Reusing a query must still read the next bound value.
+  if settings.POSTGRES_URI
+    adapter = postgres settings.POSTGRES_URI, {statementLimit: 8, poolSize: 1}
+    named = application database: adapter, models: [Ticket]
+    attempt
+      waitForIt named.connect()
+      tickets = named.collection Ticket
+      first = waitForIt tickets.create {label: 'Full', rank: 701}
+      second = waitForIt tickets.create {label: 'Empty', rank: 702}
+      view = tickets.select 'rank', 'label'
+      assert.deepEqual (waitForIt view.find first._id), {rank: 701, label: 'Full'}
+      assert.deepEqual (waitForIt view.find second._id), {rank: 702, label: 'Empty'}
+    regardless
+      waitForIt named.stop()
+  waitForIt drift settings
+  present "PASS #{label} · optional keys, predicates, ordering, projections and schema drift"
+  waitForIt clientSuite settings, root
+
+# Reopen the configured SQL store and verify the previous committed state.
+restart = (settings) ->
+  label = if settings.POSTGRES_URI then 'PostgreSQL' otherwise 'SQLite'
+  verifyRestart settings, label
+
+# Coordinate disposable PostgreSQL and SQLite resources across the suite.
+run = ->
+  # A valid host and database name cannot make a different protocol a PostgreSQL connection.
+  assert.throws (-> postgres 'https://db.example.test/notes'), /database name/
+  assert.throws (-> postgres 'postgres://localhost'), /database name/
+  assert.throws (-> sqlite ''), /SQLite/
+  assert.throws (-> configured env {POSTGRES_URI: ' '}), /POSTGRES_URI/
+  assert.throws (-> configured env {SQLITE_FILE: ':memory:'}), /persistent file/
+  assert.throws (-> configured env {MONGO_URI: 'a', SQLITE_FILE: 'b'}), /only one/
+  root = fs.mkdtempSync join(tmpdir(), 'wardell-sql-')
+  attempt
+    waitForIt withSQLite root, check, restart
+    if process.env.WARDELL_PG_BIN
+      waitForIt withPostgres process.env.WARDELL_PG_BIN, check, restart
+    otherwise
+      present 'PostgreSQL was not selected. Set WARDELL_PG_BIN for the full run.'
+  regardless
+    fs.rmSync root, recursive: yes, force: yes
+
+run()

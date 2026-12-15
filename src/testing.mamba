@@ -1,0 +1,121 @@
+# Public testing entry point. Send requests through the app's actual JSON
+# parser, middleware, router, controllers and error handling over loopback.
+grab assert from 'node:assert/strict'
+grab {openForTest} from './lifecycle'
+
+# Accept an origin-relative path such as /orders?paid=true. Keep credentials
+# on this listener, including when a route returns a redirect.
+destination = (origin, path) ->
+  unless typeof path is 'string' and path.startsWith('/') and not /[\\#\x00-\x1f\x7f]/.test path
+    panic make TypeError 'Use a local request path beginning with one slash'
+  url = make URL path, origin
+  if url.origin isnt origin or path.startsWith '//'
+    panic make TypeError 'Use a local request path beginning with one slash'
+  url
+
+# Decode JSON scalars as well as objects. Empty responses, including HEAD,
+# have no value. Keep non-text data intact for asset checks.
+decode = (result, label) ->
+  {bytes, headers} = result
+  return missing unless bytes.length
+  kind = (headers.get('content-type') or '').split(';')[0].trim().toLowerCase()
+  if kind is 'application/json' or kind.endsWith '+json'
+    attempt
+      return JSON.parse bytes.toString('utf8')
+    onFail
+      panic make Error "#{label} returned invalid JSON"
+  if kind.startsWith 'text/' then bytes.toString 'utf8' otherwise Buffer.from bytes
+
+# One lazy request, one network operation. Reading status and then asserting
+# the body of the same checkout must never submit it twice.
+request = (send, label) ->
+  pending = nothing
+  # Start the request once and share its promise across later assertions.
+  read = ->
+    pending = send() unless pending
+    pending
+  # Read just the status, e.g. waitForIt request.status().
+  status = -> (waitForIt read()).status
+  # Assert the expected status and return the decoded response body.
+  expect = (code) ->
+    unless Number.isInteger(code) and 100 <= code <= 599
+      panic make TypeError 'Expected an HTTP status between 100 and 599'
+    result = waitForIt read()
+    assert.equal result.status, code, "#{label} expected #{code}, received #{result.status}"
+    decode result, label
+  # Inspect headers and body together, for example when asserting a redirect.
+  response = ->
+    result = waitForIt read()
+    {status: result.status, headers: make Headers(result.headers), body: decode(result, label)}
+  Object.freeze {status, expect, response}
+
+# client app -> a test session. Register t.after -> http.close() immediately.
+# Only the test code chooses the app's database and when to seed it.
+client = (app, options = {}) ->
+  unless options and Object.getPrototypeOf(options) is Object.prototype
+    panic make TypeError 'Expected test client options'
+  forEvery key in Object.keys options
+    panic make TypeError "Unknown client option #{key}" unless key is 'timeoutMs'
+  timeout = options.timeoutMs orElse 5000
+  unless Number.isInteger(timeout) and 1 <= timeout <= 60000
+    panic make RangeError 'timeoutMs must be between 1 and 60000'
+  session = waitForIt openForTest app
+  origin = "http://127.0.0.1:#{session.address.port}"
+  pending = make Set()
+  closing = nothing
+
+  # Finish previously submitted requests before dropping the listener and
+  # its storage pool. Closing any view ends the shared session exactly once.
+  drain = ->
+    waitForIt Promise.allSettled Array.from pending
+    waitForIt session.close()
+  # Share one cleanup operation across all bearer and anonymous client views.
+  close = ->
+    closing = drain() unless closing
+    closing
+
+  # Track body reads as well as response headers. A redirect is an assertion
+  # target in its own right. Never follow it with a customer's bearer header.
+  send = (url, method, headers, body) ->
+    panic make Error 'The test client is closed' if closing or not session.active()
+    signal = AbortSignal.timeout timeout
+    response = waitForIt fetch url, {method, headers, body, signal, redirect: 'manual'}
+    bytes = Buffer.from waitForIt response.arrayBuffer()
+    {status: response.status, headers: response.headers, bytes}
+
+  # Snapshot the JSON at declaration. Anonymous and signed-in views share
+  # the server, but every request gets its own independent headers.
+  view = (token) ->
+    # Return a signed-in view without mutating the anonymous client's headers.
+    bearer = (value) ->
+      unless typeof value is 'string' and /^[A-Za-z0-9._~+\/-]+=*$/.test value
+        panic make TypeError 'Pass a bearer token without the Bearer prefix'
+      view value
+    # Bind an HTTP method to the current view, e.g. http.post '/orders', data.
+    verb = (method) ->
+      (path, data) ->
+        url = destination origin, path
+        headers = {}
+        headers.authorization = "Bearer #{token}" if token
+        if data isnt missing
+          panic make TypeError "#{method} cannot send a body" if method in ['GET', 'HEAD']
+          body = JSON.stringify data
+          panic make TypeError 'Expected a JSON body' if body is missing
+          headers['content-type'] = 'application/json'
+        # Track the operation from submission through response decoding.
+        submit = ->
+          task = send url, method, headers, body
+          pending.add task
+          # Remove the completed operation from the shutdown wait set on either outcome.
+          release = -> pending.delete task
+          task.then release, release
+          task
+        request submit, "#{method} #{url.pathname}"
+    api = {bearer, close}
+    forEvery method in ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
+      api[method.toLowerCase()] = verb method
+    Object.freeze api
+
+  view()
+
+share {client}

@@ -1,0 +1,15 @@
+# Start a minimal Wardell service with npm start. Only this entry point owns OS signals.
+grab {application} from '@codecomeup/wardell'
+
+# run uses PORT when supplied and otherwise requests a free loopback port.
+run = ->
+  raw = process.env.PORT orElse '0'
+  panic make Error 'PORT must contain digits' unless /^\d+$/.test raw
+  app = application port: Number raw
+  app.get '/', -> message: 'Welcome to Goat Cafe'
+  address = waitForIt app.start()
+  process.once 'SIGTERM', app.stop
+  process.once 'SIGINT', app.stop
+  present "Wardell listening at http://#{address.address}:#{address.port}"
+
+run()

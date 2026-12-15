@@ -1,0 +1,134 @@
+# Rebuild the full reference site and run its original Jest tests. Then put the
+# same clients and data behind the Wardell controllers for a direct comparison.
+grab {join, resolve} from 'node:path'
+grab fs from 'node:fs'
+grab assert from 'node:assert/strict'
+grab {integrated} from './integrated'
+grab {withCafe} from './fixture'
+grab {withSQLite, withPostgres} from './sql'
+grab {withMongo} from './mongo'
+
+# Run the same journeys against the original app and the Wardell routes.
+exercise = (fixture) ->
+  {cwd, run} = fixture
+  suite = join cwd, 'tdd/e2e.spec.mamba'
+  body = fs.readFileSync suite, 'utf8'
+  original = "spawn path.join(ROOT, 'node_modules', '.bin', 'mamba'), ['server.mamba']"
+  cli = "spawn process.execPath, [path.join(env.WARDELL_PACKAGE, 'dist/wardell.js'), 'start', '--app', 'domain/app.mamba']"
+  assert.ok body.includes original
+  modes = ['express', 'wardell']
+  modes = ['wardell'] if fixture.env.SQLITE_FILE or fixture.env.POSTGRES_URI
+  if fixture.env.WARDELL_KOFU
+    modes = ['wardell']
+    body = body.replace 'server = spawn', "env.KOFU_ORIGIN = base\n    server = spawn"
+  forEvery mode in modes
+    present "Goat Cafe / #{mode}"
+    # Only the launch command differs. Restore the original for each client.
+    if mode is 'wardell'
+      fs.writeFileSync suite, body.replace(original, cli)
+    attempt
+      run process.execPath, [join(cwd, 'node_modules/.bin/mamba'), join(__dirname, 'contract.mamba'), '--', mode]
+      run 'node_modules/.bin/jest', ['--no-cache', '--runInBand', '--runTestsByPath', 'tdd/e2e.spec.mamba']
+    regardless
+      fs.writeFileSync suite, body if mode is 'wardell'
+
+# build serves the same fonts, styles and production client that a visitor uses.
+build = (fixture) ->
+  fixture.run 'npm', ['run', 'build']
+
+# The optional Kofu client uses an already built package. Extract it beside
+# the isolated app, preserving the reference application's dependency tree.
+kofu = (fixture, packages) ->
+  {cwd, base} = fixture
+  version = JSON.parse(fs.readFileSync(join(packages, 'server/package.json'), 'utf8')).version
+  archive = process.env.KOFU_ARCHIVE orElse join(packages, "dist/registry/codecomeup-kofu-#{version}.tgz")
+  target = join base, 'node_modules/@codecomeup/kofu'
+  fs.mkdirSync target, recursive: yes
+  fixture.run 'tar', ['-xzf', archive, '-C', target, '--strip-components=1']
+  # Use the exact browser dependency from the workspace alongside the packed client.
+  dom = fs.realpathSync join(packages, 'core/node_modules/snabbdom')
+  # Identify the installed package from its own manifest for the measurement record.
+  versionOf = (folder) -> JSON.parse fs.readFileSync(join(folder, 'package.json'), 'utf8')
+  assert.equal versionOf(dom).version, versionOf(target).dependencies.snabbdom
+  fs.symlinkSync dom, join(base, 'node_modules/snabbdom'), 'dir'
+  fs.cpSync join(packages, 'examples/cafe'), join(cwd, 'src/kofu'), recursive: yes
+  fs.writeFileSync join(cwd, 'src/index.mamba'), "grab './kofu/client'\n"
+  build fixture
+
+# Both browser clients must exercise both listeners. Persistent trials share
+# one fresh database, using independent accounts for every HTTP and UI journey.
+clients = (fixture) ->
+  exercise fixture
+  if process.env.KOFU_PACKAGES
+    present 'Switching to the Kofu Goat Cafe client'
+    kofu fixture, resolve(process.env.KOFU_PACKAGES)
+    exercise fixture
+    if process.env.MAMBA_ARCHIVE
+      present 'Goat Cafe / integrated Kofu SSR and hydration'
+      integrated fixture
+      exercise fixture
+
+# Replace only the test secret and, for Mongo, the memory-only test setup.
+prepare = (fixture, persistent) ->
+  entry = join fixture.cwd, 'tdd/e2e.spec.mamba'
+  body = fs.readFileSync entry, 'utf8'
+  assert.ok body.includes 'thanos env.MONGO_URI'
+  body = body.replace /^SECRET = .*$/m, 'SECRET = process.env.SECRET'
+  if persistent
+    body = body.replace 'thanos env.MONGO_URI', 'env.MONGO_URI = process.env.MONGO_URI'
+  fs.writeFileSync entry, body
+  build fixture
+
+# Reset only the fixture application. Keep the reference API assertions intact.
+replay = (fixture) ->
+  # Reuse the reference API assertions without editing any expectations.
+  helper = join fixture.cwd, 'tdd/helpers/api.mamba'
+  before = fs.readFileSync helper, 'utf8'
+  statement = "grab app from '../../app-server'"
+  assert.ok before.includes statement
+  start = before.indexOf statement
+  end = before.indexOf 'signUp ='
+  assert.ok end > start
+  plumbing = "app = process.env.WARDELL_TEST_ORIGIN\napi = -> request app\nreset = ->\n  ready = waitForIt api().get '/_wardell/ready'\n  expect(ready.status).toBe 200\n\n"
+  after = before.slice(0, start) + plumbing + before.slice(end).replace(', account, store, seed}', ', account}')
+  fs.writeFileSync helper, after
+  present 'Replaying original API suite through Wardell controllers'
+  fixture.run 'node_modules/.bin/mamba', [join(__dirname, 'replay.mamba')]
+  return
+
+# Express has no SQL backend. Repeat the original API and all three UI
+# configurations against Wardell alone on each new persistent engine.
+sqlCafe = (fixture, settings) ->
+  Object.assign fixture.env, settings
+  prepare fixture, no
+  fixture.run process.execPath, [join(fixture.env.WARDELL_PACKAGE, 'dist/wardell.js'), 'seed', '--app', 'domain/app.mamba']
+  replay fixture
+  clients fixture
+
+# Isolated runs prevent a changed client entry point from carrying over.
+accept = ->
+  waitForIt withCafe (fixture) ->
+    present 'Original Goat Cafe · memory'
+    prepare fixture, no
+    fixture.run 'node_modules/.bin/jest', ['--no-cache', '--runInBand', '--testPathIgnorePatterns=e2e.spec.mamba']
+    replay fixture
+    clients fixture
+  if process.env.WARDELL_MONGOD
+    waitForIt withCafe (fixture) ->
+      present 'Original Goat Cafe · disposable MongoDB'
+      prepare fixture, yes
+      waitForIt withMongo fixture.base, process.env.WARDELL_MONGOD, (uri) ->
+        fixture.env.MONGO_URI = uri
+        fixture.run 'node_modules/.bin/mamba', ['seed.mamba']
+        fixture.run process.execPath, [join(fixture.env.WARDELL_PACKAGE, 'dist/wardell.js'), 'seed', '--app', 'domain/app.mamba']
+        replay fixture
+        clients fixture
+  waitForIt withCafe (fixture) ->
+    present 'Goat Cafe · disposable SQLite'
+    withSQLite fixture.base, (settings) -> sqlCafe fixture, settings
+  if process.env.WARDELL_PG_BIN
+    waitForIt withCafe (fixture) ->
+      present 'Goat Cafe · disposable PostgreSQL'
+      withPostgres process.env.WARDELL_PG_BIN, (settings) -> sqlCafe fixture, settings
+
+accept()

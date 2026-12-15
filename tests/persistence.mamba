@@ -1,0 +1,121 @@
+# Identical persistence contracts for MongoDB, SQLite and PostgreSQL.
+grab assert from 'node:assert/strict'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab Order from '../spec/goat-cafe/models/Order.mamba'
+grab Cart from '../spec/goat-cafe/services/Cart.mamba'
+grab {randomBytes} from 'node:crypto'
+grab createCafe from '../spec/goat-cafe/app.mamba'
+grab seed from '../spec/goat-cafe/database/seed.mamba'
+
+# Same application, independent connection pools. Race both inserts and edits.
+exercise = (left, right, label, inspect) ->
+  waitForIt Promise.all [left.connect(), left.connect(), right.connect()]
+  waitForIt Promise.all [left.run(seed), right.run(seed)]
+  waitForIt inspect left
+  items = left.collection Item
+  users = right.collection User
+  assert.equal (waitForIt items.all()).length, 22
+  burger = waitForIt items.findOne name: 'Hamburger'
+  group = waitForIt left.collection(Category).find burger.category
+  assert.equal group.name, 'Sandwiches'
+  assert.equal (waitForIt items.where(category: group._id).ascending('name'))[0].name, 'Hamburger'
+  user = waitForIt users.create name: ' Ann ', email: ' A@example.com ', password: 'test-hash'
+  # Require an email index conflict without leaking a rejected address.
+  duplicate = (issue) -> issue.code is 11000 and issue.fields[0] is 'email' and not issue.message.includes('@')
+  waitForIt assert.rejects left.collection(User).create(email: 'a@example.com'), duplicate
+  waitForIt assert.rejects users.findOrCreate({name: 'Other'}, {email: 'a@example.com'}), duplicate
+  account = waitForIt users.findOne email: 'A@EXAMPLE.COM'
+  assert.equal account.password, 'test-hash'
+  assert.equal JSON.parse(JSON.stringify(account)).password, missing
+  assert.equal (waitForIt users.update(user._id, {name: 'Ana'})).__v, 1
+  assert.equal (waitForIt users.delete(user._id)), yes
+  assert.equal (waitForIt users.delete(user._id)), no
+  assert.equal (waitForIt users.find(user._id)), nothing
+  present "PASS #{label} · concurrent seeds, query parity, private fields and CRUD"
+
+  orders = left.collection Order
+  other = right.collection Order
+  selector = user: 'ann', isPaid: no
+  opened = waitForIt Promise.all (table.findOrCreate(selector) forEvery table in [orders, other, orders, other])
+  assert.equal (make Set _.pluck(opened, '_id')).size, 1
+  original = opened[0]
+  # Add the same burger through two independently bound apps.
+  add = (app) -> app.run -> Cart.add 'ann', burger._id
+  waitForIt Promise.all [add(left), add(right), add(left), add(right)]
+  cart = waitForIt orders.find original._id
+  assert.equal cart.totalQty(), 4
+  assert.equal cart.__v, 4
+  assert.equal cart.lineItems.length, 1
+  assert.match cart.lineItems[0]._id, /^[a-f0-9]{24}$/
+  # Recognize a stale revision by the shared HTTP conflict status.
+  conflict = (issue) -> issue.status is 409
+  # Return an unchanged draft to isolate the revision check.
+  identity = (record) -> record
+  waitForIt assert.rejects orders.revise(original, identity), conflict
+  waitForIt assert.rejects other.revise(cart, identity), conflict
+  waitForIt assert.rejects orders.revise(cart, identity, {guard: {user: 'bob'}}), conflict
+  # Submit a malformed edit and verify the stored order is still intact.
+  invalid = (draft) ->
+    draft.lineItems[0].qty = 150
+    draft
+  waitForIt assert.rejects orders.revise(cart, invalid), RangeError
+  assert.equal (waitForIt orders.find(cart._id)).__v, 4
+  # Check out the same customer's cart from competing connections.
+  pay = (app) -> app.run -> Cart.checkout 'ann'
+  attempts = waitForIt Promise.allSettled [pay(left), pay(right)]
+  assert.deepEqual _.pluck(attempts, 'status').sort(), ['fulfilled', 'rejected']
+  rejected = attempts.find (entry) -> entry.status is 'rejected'
+  assert.equal rejected.reason.status, 409
+  replacement = waitForIt other.findOrCreate selector
+  assert.notEqual replacement._id, cart._id
+  waitForIt assert.rejects orders.revise(cart, identity, {guard: selector, retries: 3}), conflict
+  waitForIt assert.rejects orders.update(cart._id, {isPaid: no}), code: 11000
+  assert.equal (waitForIt other.find(replacement._id)).totalQty(), 0
+  present "PASS #{label} · one open cart, competing writes, one checkout and stale-edit rejection"
+
+  # Close every Wardell pool. Reconnect and verify the paid quote from disk.
+  waitForIt items.update burger._id, priceCents: 800
+  waitForIt Promise.all [left.stop(), right.stop()]
+  waitForIt assert.rejects orders.all(), /Connect/
+  address = waitForIt left.start()
+  response = waitForIt fetch "http://127.0.0.1:#{address.port}/_wardell/ready"
+  assert.equal response.status, 200
+  waitForIt response.json()
+  assert.equal (waitForIt items.find(burger._id)).priceCents, 800
+  history = waitForIt left.run -> Cart.history 'ann'
+  assert.equal history.length, 1
+  assert.equal history[0].totalCents(), 2380
+  assert.equal history[0].lineItems[0]._id, cart.lineItems[0]._id
+  waitForIt left.stop()
+  waitForIt assert.rejects orders.all(), /Connect/
+  present "PASS #{label} · reconnect, HTTP readiness, embedded identity and price history"
+
+# Restart the database process, then open a brand new app without any seed.
+# The quote must come from disk and still differ from the edited menu price.
+verifyRestart = (settings, label) ->
+  app = createCafe Object.assign {}, settings, NODE_ENV: 'production', SECRET: randomBytes(32).toString('hex')
+  attempt
+    waitForIt app.start()
+    burger = waitForIt app.collection(Item).findOne name: 'Hamburger'
+    history = waitForIt app.run -> Cart.history 'ann'
+    assert.equal burger.priceCents, 800
+    assert.equal history.length, 1
+    assert.equal history[0].totalCents(), 2380
+    assert.equal history[0].lineItems[0].item.priceCents, 595
+    assert.equal (waitForIt app.collection(Order).where(user: 'ann', isPaid: no).all()).length, 1
+    present "PASS #{label} · fresh application after storage restart, without reseeding"
+    waitForIt app.stop()
+    waitForIt app.runSeed()
+    assert.equal app.status(), 'idle'
+    assert.equal (waitForIt app.collection(Item).find burger._id).priceCents, 595
+    assert.equal (waitForIt app.collection(Item).all()).length, 22
+    archived = waitForIt app.run -> Cart.history 'ann'
+    assert.equal archived[0]._id, history[0]._id
+    assert.equal archived[0].totalCents(), 2380
+    present "PASS #{label} · explicit offline seed restored menu and preserved paid receipt"
+  regardless
+    waitForIt app.stop()
+
+share {exercise, verifyRestart}

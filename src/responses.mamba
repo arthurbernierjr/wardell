@@ -1,0 +1,117 @@
+# Adapt final MambaScript expressions to Express 5 responses. Keep error details private.
+grab {Unavailable, busy} from './capacity'
+grab {setTimeout, clearTimeout} from 'node:timers'
+
+# Reply tags an explicit response. Ordinary objects with status and body keys remain data.
+blueprint Reply
+  # Keep reply 201, item distinct from user data containing a status key.
+  constructor: (@status, @body) ->
+
+# A PublicProblem contains only the message the developer chose to show.
+blueprint PublicProblem
+  # Store only the safe status and message supplied by problem 404, 'Missing item'.
+  constructor: (@status, @message) ->
+
+# Check status codes before headers are written, e.g. checkStatus 404, 400.
+checkStatus = (code, minimum) ->
+  unless Number.isInteger(code) and minimum <= code <= 599
+    panic make RangeError 'Invalid HTTP response status'
+
+# Send an explicit status, e.g. reply 202, job.
+reply = (status, body) ->
+  checkStatus status, 200
+  make Reply status, body
+
+# Raise an expected failure, e.g. panic problem 409, 'The cart changed.'
+problem = (status, message) ->
+  checkStatus status, 400
+  panic make TypeError 'Expected a public message' unless typeof message is 'string'
+  make PublicProblem status, message
+
+# A schema failure carries only field paths, codes and predefined messages.
+# Keep msg for clients that display a single error.
+invalid = (errors) ->
+  first = errors[0]
+  issue = problem 400, "#{first.field}: #{first.msg}"
+  issue.errors = errors
+  issue
+
+# endpoint handler -> Express callback. Express 5 forwards rejected promises to sendFailure.
+endpoint = (handler, context) ->
+  panic make TypeError 'Expected a function' unless typeof handler is 'function'
+  (req, res) ->
+    ctx = if context then context req, res otherwise {request: req, response: res}
+    result = waitForIt handler ctx
+    return if res.headersSent or res.writableEnded
+    if result instanceof Reply
+      res.status result.status
+      return res.end() if result.body is missing
+      result = result.body
+    if result is missing then res.status(204).end() otherwise res.json result
+
+# Last middleware. Never reflect an exception's text, stack or raw body in JSON.
+sendFailure = (issue, req, res, next, validationStatus) ->
+  return next issue if res.headersSent
+  return busy res if issue instanceof Unavailable
+  if issue instanceof PublicProblem
+    body = msg: issue.message
+    body.errors = issue.errors if issue.errors
+    status = if issue.errors then validationStatus otherwise issue.status
+    res.status(status).json body
+  otherwise if issue?.type is 'entity.parse.failed' or issue?.type is 'request.size.invalid' or issue instanceof URIError
+    res.status(400).json msg: 'Invalid request'
+  otherwise if issue?.type is 'entity.too.large'
+    res.status(413).json msg: 'Request too large'
+  otherwise if issue?.type in ['charset.unsupported', 'encoding.unsupported']
+    res.status(415).json msg: 'Unsupported encoding'
+  otherwise
+    res.status(500).json msg: 'Internal server error'
+
+# readiness life, options -> one bounded probe shared by concurrent health requests.
+# Retain an uncooperative pending probe after timeout rather than piling up calls.
+readiness = (life, options, connection) ->
+  check = options.ready orElse -> yes
+  timeout = options.readyTimeoutMs orElse 1000
+  panic make TypeError 'Expected a readiness function' unless typeof check is 'function'
+  unless Number.isInteger(timeout) and 1 <= timeout <= 30000
+    panic make RangeError 'readyTimeoutMs must be between 1 and 30000'
+  pending = nothing
+  # A timed-out check is shared only by requests to the same listener.
+  # An old probe settling late must not clear the new listener's check.
+  generation = nothing
+  # Share a pending readiness check across callers for this listener generation.
+  probe = (owner) ->
+    controller = make AbortController()
+    timer = nothing
+    limit = make Promise (resolve) ->
+      # Resolve the timeout first so even a slow abort handler cannot extend the deadline.
+      expire = ->
+        resolve no
+        controller.abort()
+      timer = setTimeout expire, timeout
+    # Check storage before invoking the application probe with the same abort signal.
+    call = ->
+      if connection
+        return no unless waitForIt connection.ready controller.signal
+      check controller.signal
+    # Clear the deadline without disturbing a replacement listener's pending check.
+    release = ->
+      clearTimeout timer
+      pending = nothing if generation is owner
+    task = Promise.resolve().then(call).finally release
+    Promise.race [task, limit]
+  ->
+    healthy = no
+    if life.status() is 'listening'
+      owner = life.generation()
+      if not pending or generation isnt owner
+        generation = owner
+        pending = probe owner
+      attempt
+        healthy = (waitForIt pending) is yes and life.generation() is owner and life.status() is 'listening'
+      onFail
+        healthy = no
+    code = if healthy then 200 otherwise 503
+    reply code, ready: healthy
+
+share {invalid, endpoint, sendFailure, readiness, problem, reply}

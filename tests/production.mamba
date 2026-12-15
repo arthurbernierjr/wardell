@@ -1,0 +1,283 @@
+# Real HTTP admission, SQL queue exhaustion, failed upgrades and recovery.
+# Never connect to a configured production store or start a public listener.
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab timers from 'node:timers/promises'
+grab {randomUUID} from 'node:crypto'
+grab {application, Model} from '@codecomeup/wardell'
+grab {sqlite, postgres} from '@codecomeup/wardell/data'
+grab {withSQLite, withPostgres} from './cafe/sql'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab createCafe from '../spec/goat-cafe/app.mamba'
+
+# Recreate historical files with the same name but independent declarations.
+version = (extra, unique) ->
+  # Use a minimal model to isolate transaction behavior from the cafe controllers.
+  blueprint Note inheritsFrom Model
+    @text 'title'
+  Note.integer 'rank' if extra
+  Note.unique ['title'] if unique
+  Note
+
+# A duplicate prevents a new unique index. Even the preceding ADD COLUMN
+# must roll back. Fix the data and apply twice to test a deployment retry.
+migration = (database) ->
+  Original = version no, no
+  Revised = version yes, yes
+  assert.equal database.preview(Original, Revised).length, 2
+  assert.throws (-> database.preview Revised, Original), /additive/
+  first = application {database, models: [Original]}
+  old = first.collection Original
+  attempt
+    waitForIt first.connect()
+    waitForIt old.create title: 'Menu'
+    duplicate = waitForIt old.create title: 'Menu'
+    waitForIt first.stop()
+    waitForIt assert.rejects database.migrate Original, Revised
+    waitForIt first.connect()
+    assert.equal (waitForIt old.all()).length, 2
+    waitForIt old.delete duplicate._id
+  regardless
+    waitForIt first.stop()
+  waitForIt database.migrate Original, Revised
+  waitForIt database.migrate Original, Revised
+  Revised
+
+# One held operation fills the only slot. Queue a write and let it expire.
+# Probes bypass HTTP admission, but readiness still needs a database permit.
+pressure = (app, Note, url) ->
+  records = app.collection Note
+  enter = Promise.withResolvers()
+  leave = Promise.withResolvers()
+  holding = app.transaction ->
+    waitForIt Note.create title: 'Pending'
+    enter.resolve()
+    waitForIt leave.promise
+    panic make Error 'cancel order'
+  attempt
+    waitForIt enter.promise
+    queued = records.create title: 'Expired'
+    refused = assert.rejects queued, /temporarily unavailable/
+    response = waitForIt fetch url + '/notes'
+    assert.equal response.status, 503
+    assert.equal response.headers.get('retry-after'), '1'
+    assert.deepEqual (waitForIt response.json()), msg: 'Service temporarily unavailable'
+    waitForIt refused
+  regardless
+    leave.resolve()
+    waitForIt assert.rejects holding, /cancel order/
+  assert.equal (waitForIt records.all()).length, 1
+  assert.equal (waitForIt fetch(url + '/notes')).status, 200
+
+# Delayed continuations cannot borrow the connection after rollback.
+deadlines = (database, Note) ->
+  app = application {database, models: [Note]}
+  attempt
+    waitForIt app.connect()
+    latch = Promise.withResolvers()
+    later = app.transaction ->
+      waitForIt Note.create title: 'Timeout'
+      waitForIt latch.promise
+      Note.create title: 'Late'
+    waitForIt assert.rejects later, /temporarily unavailable/
+    latch.resolve()
+    waitForIt timers.setTimeout 30
+    assert.equal (waitForIt app.collection(Note).all()).length, 1
+  regardless
+    waitForIt app.stop()
+
+# A commit can mix static and explicit collection methods. A failure on
+# either path cancels both, including a native constraint failure.
+transactions = (database, Note) ->
+  app = application {database, models: [Note]}
+  records = app.collection Note
+  app.get '/notes', -> Note.all()
+  attempt
+    address = waitForIt app.start()
+    waitForIt pressure app, Note, "http://127.0.0.1:#{address.port}"
+    parallel = waitForIt app.transaction -> Promise.all [Note.all(), Note.all()]
+    assert.deepEqual _.pluck(parallel, 'length'), [1, 1]
+    # Fail inside the transaction and check rollback of earlier writes.
+    duplicate = -> app.transaction ->
+      waitForIt Note.create title: 'Discard me'
+      records.create title: 'Menu'
+    waitForIt assert.rejects duplicate(), code: 11000
+    assert.equal (waitForIt records.all()).length, 1
+    # Attempt to open a second transaction from the existing lease.
+    nested = -> app.transaction -> app.transaction -> yes
+    waitForIt assert.rejects nested(), /Nested/
+    id = waitForIt app.transaction ->
+      saved = waitForIt Note.create title: 'Drinks'
+      waitForIt records.update saved._id, rank: 2
+      saved._id
+    assert.equal (waitForIt records.find id).rank, 2
+    # Reuse the discarded revision number with different data. An escaped
+    # record must never become valid merely because that number matches.
+    latch = Promise.withResolvers()
+    delayed = nothing
+    called = no
+    # Apply a revision under transaction ownership to exercise commit visibility.
+    edit = (draft) ->
+      called = yes
+      draft
+    readBack = nothing
+    escaped = nothing
+    aborted = app.transaction ->
+      escaped = waitForIt records.update id, rank: 3, title: 'Discard'
+      readBack = waitForIt Note.find id
+      # The callback keeps the original async scope even after rollback.
+      delayed = latch.promise.then -> records.revise readBack, edit
+      panic make Error 'discard'
+    waitForIt assert.rejects aborted, /discard/
+    latch.resolve()
+    waitForIt assert.rejects delayed, status: 409
+    assert.equal called, no
+    committed = waitForIt app.transaction ->
+      fresh = waitForIt Note.find id
+      records.revise fresh, (draft) ->
+        draft.rank = 4
+        draft
+    assert.equal committed.__v, escaped.__v
+    # Detect accidental reuse of a model issued by a rolled-back transaction.
+    forbidden = -> assert.fail 'A discarded transaction entered an edit'
+    forEvery rejected in [escaped, readBack]
+      waitForIt assert.rejects records.revise(rejected, forbidden, {retries: 3}), status: 409
+    unchanged = waitForIt records.find id
+    assert.deepEqual [unchanged.rank, unchanged.title], [4, 'Drinks']
+    changed = waitForIt records.revise committed, (draft) ->
+      draft.rank += 1
+      draft
+    assert.equal changed.rank, 5
+    assert.equal changed.title, 'Drinks'
+    waitForIt records.delete id
+  regardless
+    waitForIt app.stop()
+
+# Block a writer on another SQLite connection. The parent event loop
+# must service a timer before the native lock wait has finished.
+contention = (database, Note, file) ->
+  {DatabaseSync} = require 'node:sqlite'
+  lock = make DatabaseSync file
+  app = application {database, models: [Note]}
+  attempt
+    waitForIt app.connect()
+    lock.exec 'BEGIN IMMEDIATE'
+    # A temporary lock longer than the original 350 ms should clear without
+    # losing the edit. Observe rejection immediately, even on broken builds.
+    records = app.collection Note
+    transient = Promise.allSettled [records.create({title: 'Transient'})]
+    waitForIt timers.setTimeout 500
+    lock.exec 'ROLLBACK'
+    [outcome] = waitForIt transient
+    assert.equal outcome.status, 'fulfilled'
+    assert.equal (waitForIt records.findOne title: 'Transient')._id, outcome.value._id
+    lock.exec 'BEGIN IMMEDIATE'
+    refused = assert.rejects records.create({title: 'Locked'}), /temporarily unavailable/
+    winner = waitForIt Promise.race [refused, timers.setTimeout(40, 'tick')]
+    assert.equal winner, 'tick'
+    waitForIt refused
+    lock.exec 'ROLLBACK'
+    assert.equal (waitForIt records.findOne title: 'Locked'), nothing
+    waitForIt records.create title: 'Locked'
+  regardless
+    lock.close()
+    waitForIt app.stop()
+
+# Stop PostgreSQL under a running Goat Cafe. Preserve the original token,
+# menu and HTTP listener across failure and recovery without reseeding.
+recover = (config, outage) ->
+  settings = Object.assign {}, config, NODE_ENV: 'test', SECRET: randomUUID()
+  app = createCafe settings
+  attempt
+    waitForIt app.runSeed()
+    address = waitForIt app.start()
+    url = "http://127.0.0.1:#{address.port}"
+    headers = {'content-type': 'application/json'}
+    body = JSON.stringify {name: 'Jo', email: 'jo@example.com', password: randomUUID()}
+    signup = waitForIt fetch url + '/api/users', {method: 'POST', headers, body}
+    assert.equal signup.status, 200
+    token = waitForIt signup.json()
+    # Send a signed request while the backend changes availability.
+    menu = -> fetch url + '/api/items', headers: {Authorization: "Bearer #{token}"}
+    interrupted = app.transaction ->
+      burger = waitForIt Item.findOne name: 'Hamburger'
+      waitForIt Item.update burger._id, priceCents: 200
+      waitForIt outage ->
+        assert.equal (waitForIt fetch(url + '/_wardell/live')).status, 200
+        assert.equal (waitForIt fetch(url + '/_wardell/ready')).status, 503
+        assert.equal (waitForIt menu()).status, 503
+    waitForIt assert.rejects interrupted, /temporarily unavailable/
+    original = waitForIt app.collection(Item).findOne name: 'Hamburger'
+    assert.equal original.priceCents, 595
+    assert.equal (waitForIt fetch(url + '/_wardell/ready')).status, 200
+    response = waitForIt menu()
+    assert.equal response.status, 200
+    assert.equal (waitForIt response.json()).length, 22
+  regardless
+    waitForIt app.stop()
+
+# Keep the capacity test independent of driver timings.
+admission = ->
+  assert.throws (-> application maxRequests: 0), /maxRequests/
+  assert.throws (-> sqlite ':memory:', busyTimeoutMs: 0), /busyTimeoutMs/
+  assert.throws (-> postgres 'postgres://localhost/test', busyTimeoutMs: 200), /busyTimeoutMs/
+  assert.throws (-> sqlite ':memory:', poolSize: 2), /poolSize/
+  assert.throws (-> postgres 'postgres://localhost/test', maxQueue: -1), /maxQueue/
+  app = application maxRequests: 1
+  started = Promise.withResolvers()
+  done = Promise.withResolvers()
+  app.get '/slow', ->
+    started.resolve()
+    done.promise
+  app.get '/quick', -> yes
+  attempt
+    address = waitForIt app.start()
+    url = "http://127.0.0.1:#{address.port}"
+    slow = fetch url + '/slow'
+    waitForIt started.promise
+    assert.equal (waitForIt fetch(url + '/quick')).status, 503
+    assert.equal (waitForIt fetch(url + '/_wardell/live')).status, 200
+    done.resolve yes
+    assert.equal (waitForIt slow).status, 200
+    assert.equal (waitForIt fetch(url + '/quick')).status, 200
+  regardless
+    done.resolve yes
+    waitForIt app.stop()
+
+# Exercise limits and recovery against a disposable database and local app.
+check = (config, root, outage) ->
+  options = {maxQueue: 1, queueMs: 150, transactionMs: 4000}
+  if config.POSTGRES_URI
+    options.poolSize = 1
+    # Create a PostgreSQL adapter with this test's admission limits.
+    adapter = -> postgres config.POSTGRES_URI, options
+    label = 'PostgreSQL'
+  otherwise
+    # Reuse the same bounds against a SQLite file and its single worker.
+    adapter = -> sqlite config.SQLITE_FILE, options
+    label = 'SQLite'
+  database = adapter()
+  Note = waitForIt migration database
+  waitForIt transactions database, Note
+  options.transactionMs = 250
+  waitForIt deadlines adapter(), Note
+  if outage
+    waitForIt recover config, outage
+  otherwise
+    waitForIt contention database, Note, config.SQLITE_FILE
+  present "PASS #{label} · atomic migration, bounded queues, transactions, deadlines and recovery"
+
+# Run the production checks while ensuring fixture shutdown on failure.
+run = ->
+  waitForIt admission()
+  present 'PASS HTTP admission and health probes'
+  root = fs.mkdtempSync join(tmpdir(), 'wardell-production-')
+  attempt
+    waitForIt withSQLite root, check
+    waitForIt withPostgres process.env.WARDELL_PG_BIN, check if process.env.WARDELL_PG_BIN
+  regardless
+    fs.rmSync root, recursive: yes, force: yes
+
+run()

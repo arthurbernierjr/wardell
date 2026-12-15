@@ -1,0 +1,175 @@
+# A Wardell input reader is a synchronous function. Build readers once at module
+# load, then validate a fresh request without retaining any submitted values.
+grab {invalid, problem} from './responses'
+grab {portableText} from './schema'
+checks = make WeakMap()
+
+# Only server-defined paths and messages may reach a response. Never copy an
+# unknown key, rejected value or original request into the error list.
+reject = (errors, field, code, msg) ->
+  errors.push {field, code, msg}
+  return
+
+# Run a schema as a function or through ctx.body and ctx.param. Ordinary
+# application callbacks keep their existing single-argument contract.
+readInput = (value, reader, path) ->
+  return value unless reader exists
+  return reader(value) unless checks.has reader
+  errors = []
+  result = checks.get(reader) value, path, errors
+  panic invalid errors if errors.length
+  result
+
+# Express leaves the body undefined for a skipped content type. A bodyless
+# action must not treat unparsed payload bytes as permission to proceed.
+readBody = (req, reader) ->
+  if checks.has(reader) and req.body is missing
+    if Number(req.headers['content-length']) > 0 or req.headers['transfer-encoding']
+      panic problem 415, 'Send a JSON body with Content-Type application/json.'
+  readInput req.body, reader, 'body'
+
+# Store the inner check separately so nested objects can collect sibling errors
+# in declaration order. Each top-level call gets its own result and error list.
+define = (check) ->
+  # Allow a direct call such as signup data to use the same errors as HTTP.
+  reader = (value) -> readInput value, reader, 'input'
+  checks.set reader, check
+  Object.freeze reader
+
+# Accept JSON records. Arrays, class instances and inherited defaults cannot
+# supply fields. Reuse this guard for declarations to catch mistakes at startup.
+plain = (value) ->
+  value exists and typeof value is 'object' and Object.getPrototypeOf(value) is Object.prototype
+
+# Validate the developer's options before serving requests. Capture a copy so
+# changing the source options later cannot silently change the accepted range.
+settings = (options, allowed, floor) ->
+  panic make TypeError 'Expected input options' unless plain options
+  result = {}
+  forEvery key in Object.keys options
+    panic make TypeError "Unknown input option #{key}" unless key in allowed
+    value = options[key]
+    if key in ['min', 'max', 'maxBytes']
+      unless Number.isSafeInteger(value) and value >= floor
+        panic make TypeError "Invalid input bound #{key}"
+    otherwise unless typeof value is 'boolean'
+      panic make TypeError "Expected boolean #{key}"
+    result[key] = value
+  panic make RangeError 'Minimum exceeds maximum' if result.min > result.max
+  result
+
+# Require all named fields and reject extra keys at every level. A new object
+# keeps the original HTTP body intact for existing middleware.
+object = (shape) ->
+  panic make TypeError 'Expected a field declaration' unless plain shape
+  names = Object.keys shape
+  expected = if names.length then "Only #{names.join ', '} can be submitted." otherwise 'Send an empty object.'
+  fields = names.map (name) ->
+    unless /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(name) and not (name of Object.prototype)
+      panic make TypeError "Invalid input field #{name}"
+    check = checks.get shape[name]
+    panic make TypeError "Expected a Wardell input reader for #{name}" unless check
+    {name, check}
+  define (value, path, errors) ->
+    return reject(errors, path, 'object', 'Send a JSON object.') unless plain value
+    if Object.keys(value).some (key) -> not names.includes key
+      reject errors, path, 'unknown', expected
+    result = {}
+    forEvery {name, check} in fields
+      field = "#{path}.#{name}"
+      if Object.hasOwn(value, name) and value[name] isnt missing
+        result[name] = check value[name], field, errors
+      otherwise
+        reject errors, field, 'required', 'This field is required.'
+    result
+
+# Bodyless actions such as checkout accept either no parsed body or an empty
+# JSON object. Never silently accept an owner, price or state change.
+empty = (options = {}) ->
+  settings options, []
+  define (value, path, errors) ->
+    return if value is missing or (plain(value) and Object.keys(value).length is 0)
+    reject errors, path, 'empty', 'Omit the request body.'
+
+# Trim before checking length, e.g. input.text trim: yes, min: 1, max: 100.
+text = (options = {}) ->
+  {trim, min, max} = settings options, ['trim', 'min', 'max'], 0
+  define (value, path, errors) ->
+    return reject(errors, path, 'text', 'Enter text.') unless portableText value
+    value = value.trim() if trim
+    if value.length < min
+      msg = if min is 1 then 'Enter at least one character.' otherwise "Enter at least #{min} characters."
+      return reject errors, path, 'min', msg
+    if value.length > max
+      msg = if max is 1 then 'Enter at most one character.' otherwise "Enter at most #{max} characters."
+      return reject errors, path, 'max', msg
+    value
+
+# Do not coerce numeric strings, booleans or fractions. A zero lower bound
+# matters when a cart uses zero to remove a line.
+integer = (options = {}) ->
+  {min, max} = settings options, ['min', 'max'], Number.MIN_SAFE_INTEGER
+  define (value, path, errors) ->
+    unless Number.isSafeInteger value
+      return reject errors, path, 'integer', 'Enter a whole number.'
+    return reject(errors, path, 'min', "Use a number at least #{min}.") if value < min
+    return reject(errors, path, 'max', "Use a number no greater than #{max}.") if value > max
+    value
+
+# Treat a boolean as a distinct JSON type. The string 'false' is invalid.
+boolean = (options = {}) ->
+  settings options, []
+  define (value, path, errors) ->
+    return reject(errors, path, 'boolean', 'Use true or false.') unless typeof value is 'boolean'
+    value
+
+# Check ordinary mailbox syntax for a signup form. Ownership still requires
+# a separate verification step. Normalize only when the application asks.
+mailbox = (value) ->
+  return no if value.length > 254
+  parts = value.split '@'
+  return no unless parts.length is 2
+  [local, host] = parts
+  return no unless local.length and local.length <= 64 and /^[a-zA-Z0-9.!#$%&'*+\/=?^_\x60{|}~-]+$/.test local
+  return no if local.startsWith('.') or local.endsWith('.') or local.includes('..')
+  labels = host.split '.'
+  return no unless labels.length > 1
+  labels.every (label) -> /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test label
+
+# Use input.email normalize: yes to trim and lowercase before checking the address.
+email = (options = {}) ->
+  {normalize} = settings options, ['normalize']
+  define (value, path, errors) ->
+    if portableText value
+      value = value.trim().toLowerCase() if normalize
+      return value if mailbox value
+    reject errors, path, 'email', 'Enter an email such as name@example.com.'
+
+# Preserve exact password bytes. Login must accept older short passwords even
+# if the signup minimum increased. A hash-specific byte limit is opt-in.
+password = (options = {}) ->
+  policy = settings options, ['min', 'maxBytes', 'forLogin'], 1
+  if policy.forLogin and policy.min
+    panic make TypeError 'A login reader cannot enforce a signup minimum'
+  min = if policy.forLogin then 1 otherwise policy.min orElse 3
+  panic make RangeError 'Password minimum exceeds byte limit' if min > policy.maxBytes
+  define (value, path, errors) ->
+    unless portableText(value) and value.length
+      return reject errors, path, 'password', 'Enter a password.'
+    if not policy.forLogin and value.trim().length < min
+      return reject errors, path, 'min', "Use at least #{min} characters excluding surrounding spaces."
+    if policy.maxBytes and Buffer.byteLength(value, 'utf8') > policy.maxBytes
+      return reject errors, path, 'maxBytes', "Use at most #{policy.maxBytes} UTF-8 bytes."
+    value
+
+# The same reader validates path and body IDs. Leave existence and ownership
+# checks to the controller or service that knows which collection to examine.
+objectId = (options = {}) ->
+  settings options, []
+  define (value, path, errors) ->
+    unless typeof value is 'string' and /^[a-fA-F0-9]{24}$/.test value
+      return reject errors, path, 'objectId', 'Use a 24-character hexadecimal ID.'
+    value.toLowerCase()
+
+input = Object.freeze {object, empty, text, integer, boolean, email, password, objectId}
+share {input, readInput, readBody}

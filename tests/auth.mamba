@@ -1,0 +1,243 @@
+# Verify Wardell's public account and bearer APIs with real HTTP requests.
+# Tests generate disposable keys and use an isolated app for each scenario.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {randomBytes} from 'node:crypto'
+grab {setTimeout} from 'node:timers/promises'
+grab jwt from 'jsonwebtoken'
+grab bcrypt from 'bcryptjs'
+grab {application, Account, Model, router} from '@codecomeup/wardell'
+grab {memory} from '@codecomeup/wardell/data'
+grab {bearer} from '@codecomeup/wardell/auth'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab accounts from '../spec/goat-cafe/controllers/accounts.mamba'
+
+# Mount a reusable router. Keep the actual cafe registration and login code.
+api = router '/api'
+api.post '/users', accounts.register
+api.post '/login', accounts.login
+api.post '/unverified', (ctx) -> ctx.auth.issue user: ctx.body()
+api.post '/profile', (ctx) ->
+  user = waitForIt User.authenticate ctx.body()
+  user.name = 'Edited after login'
+  ctx.auth.issue user: user, extra: 'omit'
+api.post '/retry', (ctx) ->
+  user = waitForIt User.authenticate ctx.body()
+  waitForIt User.authenticate email: user.email, password: 'incorrect'
+  ctx.auth.issue user: user
+api.authenticated ->
+  api.get '/private', (ctx) -> {user: ctx.user, expires: ctx.auth.expiresAt.toISOString()}
+
+# Request helpers consume every response. No global process secret is used.
+newKey = -> randomBytes(32).toString 'hex'
+# Exercise case normalization while retaining spaces inside the password.
+sample = -> {name: 'Ann', email: ' ANN@Example.com ', password: ' exact case '}
+# Launch a fresh listener and attach its teardown to this test.
+launch = (t, settings = {}) ->
+  key = newKey()
+  auth = bearer Object.assign({key, account: User, lifetime: '24h'}, settings)
+  app = application database: memory(), models: [User], auth: auth
+  app.use (req, res, next) ->
+    req.user = {_id: 'upstream'}
+    next()
+  app.mount api
+  t.after -> app.stop()
+  address = waitForIt app.start()
+  # Assert the status at the transport boundary, including requests without credentials.
+  call = (path, status, data, authorization) ->
+    headers = {'content-type': 'application/json'}
+    headers.authorization = authorization if authorization
+    method = if data then 'POST' otherwise 'GET'
+    options = {method, headers}
+    options.body = JSON.stringify(data) if data
+    res = waitForIt fetch "http://127.0.0.1:#{address.port}/api/#{path}", options
+    assert.equal res.status, status, path
+    res.json()
+  {app, key, call}
+
+# Check bcrypt at the storage boundary, then verify the results expose no hash.
+test 'registration hashes once and login preserves exact bytes', ->
+  app = application models: [User], database: memory()
+  app.run ->
+    details = sample()
+    created = waitForIt User.register details
+    assert.equal created.password, missing
+    assert.equal created.email, 'ann@example.com'
+    assert.deepEqual details, sample()
+    stored = User.find created._id
+    assert.equal bcrypt.getRounds(stored.password), 10
+    assert.ok waitForIt bcrypt.compare details.password, stored.password
+    account = waitForIt User.authenticate details
+    assert.equal account._id, created._id
+    assert.equal account.password, missing
+    assert.equal User.find(created._id).password, stored.password
+    assert.equal (waitForIt User.authenticate email: details.email, password: details.password.trim()), nothing
+    assert.equal (waitForIt User.authenticate email: 'other@example.com', password: details.password), nothing
+    waitForIt assert.rejects User.register({email: 'x@example.com', password: 'é'.repeat(37)}), status: 400
+    waitForIt assert.rejects User.authenticate({email: details.email, password: 'a'.repeat(73)}), status: 400
+
+# Only the unique email index resolves a race. Errors on other keys stay distinct.
+test 'simultaneous registrations have one winner and a field-specific conflict', ->
+  app = application database: memory(), models: [User]
+  # Register in application scope to exercise the same credential policy without HTTP.
+  create = -> app.run -> User.register sample()
+  results = waitForIt Promise.allSettled [create(), create()]
+  assert.equal app.collection(User).all().length, 1
+  failed = results.find (entry) -> entry.status is 'rejected'
+  assert.ok User.duplicate failed.reason, 'email'
+  assert.equal User.duplicate(failed.reason, 'name'), no
+  assert.equal User.duplicate({code: 11000}, 'email'), no
+
+# Every path into a native bearer account collection must check the final
+# stored row. Another application can still use that blueprint independently.
+test 'guard direct inserts, updates and revisions before storing plaintext', ->
+  auth = bearer key: newKey(), account: User
+  app = application database: memory(), models: [User], auth: auth
+  users = app.collection User
+  assert.throws (-> users.create sample()), /register/
+  assert.throws (-> users.upsert {email: 'a@example.com'}, {password: 'plain'}), /register/
+  user = waitForIt app.run -> User.register sample()
+  assert.throws (-> users.update user._id, password: 'plain'), /register/
+  # Attempt a direct model mutation so account guards run even without a controller.
+  edit = (draft) ->
+    draft.password = 'plain'
+    draft
+  assert.throws (-> users.revise user, edit), /register/
+  assert.equal users.find(user._id).__v, 0
+  assert.equal users.update(user._id, {name: 'Edited'}).name, 'Edited'
+  assert.equal users.all().length, 1
+
+# A Phase 7 account keeps working with its original hash. No offline migration.
+test 'legacy cafe passwords remain readable and malformed stored data fails closed', ->
+  app = application database: memory(), models: [User]
+  app.run ->
+    hash = waitForIt bcrypt.hash 'legacy', 6
+    account = User.create email: 'ann@example.com', password: hash
+    # Try a legacy credential independently of the current registration minimum.
+    login = -> User.authenticate email: account.email, password: 'legacy'
+    assert.equal (waitForIt login())._id, account._id
+    User.update account._id, password: 'broken'
+    assert.equal (waitForIt login()), nothing
+
+# The existing browser decodes exactly user, iat and exp. The server resolves
+# profile edits and deletions from its own store while that JWT is still valid.
+test 'signed profile and expiry match the cafe while protected requests see current data', (t) ->
+  {app, key, call} = waitForIt launch t
+  token = waitForIt call 'users', 200, sample()
+  claims = jwt.verify token, key, algorithms: ['HS256']
+  assert.deepEqual Object.keys(claims).sort(), ['exp', 'iat', 'user']
+  assert.equal claims.exp - claims.iat, 86400
+  assert.deepEqual Object.keys(claims.user).sort(), ['__v', '_id', 'createdAt', 'email', 'name', 'updatedAt']
+  header = "Bearer #{token}"
+  first = waitForIt call 'private', 200, nothing, header
+  assert.equal first.expires, (make Date claims.exp * 1000).toISOString()
+  assert.deepEqual first.user, claims.user
+  users = app.collection User
+  users.update claims.user._id, name: 'Ana'
+  assert.equal (waitForIt call 'private', 200, nothing, header).user.name, 'Ana'
+  users.delete claims.user._id
+  waitForIt call 'private', 401, nothing, header
+
+# A successful request cannot lend its proof to a new request, a failed
+# attempt, a different router binding or an unverified controller.
+test 'token issuance requires the current request to prove this identity', (t) ->
+  {key, call} = waitForIt launch t
+  data = sample()
+  signUp = waitForIt call 'users', 200, data
+  person = jwt.verify(signUp, key).user
+  waitForIt call 'unverified', 401, person
+  waitForIt call 'retry', 401, data
+  token = waitForIt call 'profile', 200, data
+  claims = jwt.verify token, key
+  assert.equal claims.user.name, 'Ann'
+  assert.equal claims.extra, missing
+  second = waitForIt launch t
+  waitForIt second.call 'private', 401, nothing, "Bearer #{token}"
+
+# A foreign credential or bad expiry must never fall back to an upstream user.
+test 'accept only the configured algorithm, lifetime, subject and bearer header', (t) ->
+  {key, call} = waitForIt launch t, {lifetime: '5m', unauthorized: 'Sign in'}
+  token = waitForIt call 'users', 200, sample()
+  valid = jwt.verify token, key
+  assert.equal valid.exp - valid.iat, 300
+  user = valid.user
+  now = Math.floor(Date.now() / 1000)
+  # Require the same rejection for every invalid authorization header.
+  denied = (header) ->
+    body = waitForIt call 'private', 401, nothing, header
+    assert.deepEqual body, {msg: 'Sign in'}
+  waitForIt denied()
+  waitForIt denied "Basic #{token}"
+  waitForIt denied "Bearer #{token} extra"
+  waitForIt denied "Bearer #{token}, Bearer #{token}"
+  # Sign controlled claims to isolate payload validation from signature checks.
+  check = (claims, options = {}) -> denied 'Bearer ' + jwt.sign(claims, key, options)
+  waitForIt check {user}, {algorithm: 'HS512', expiresIn: 30}
+  waitForIt check {user}, {expiresIn: 30, noTimestamp: yes}
+  waitForIt check {user}
+  waitForIt check {user, iat: now + 300, exp: now + 400}
+  waitForIt check {user, exp: now - 60}
+  waitForIt check {user, exp: now + 600}
+  waitForIt check {user: {name: 'Ann'}, exp: now + 30}
+  waitForIt call 'private', 200, nothing, "bearer #{token}"
+
+# Limit fields in the signed snapshot and in the live lookup. The key stays
+# out of serializable configuration and the returned user stays independent.
+test 'field restrictions are captured per app and concurrent identities stay separate', (t) ->
+  fields = ['_id', 'name']
+  {call, key} = waitForIt launch t, {fields}
+  fields.push 'email'
+  other = {name: 'Bob', email: 'bob@example.com', password: 'password'}
+  tokens = waitForIt Promise.all [call('users', 200, sample()), call('users', 200, other)]
+  results = waitForIt Promise.all (call('private', 200, nothing, "Bearer #{token}") forEvery token in tokens)
+  assert.deepEqual results.map((row) -> row.user.name), ['Ann', 'Bob']
+  forEvery row, i in results
+    assert.deepEqual Object.keys(row.user).sort(), ['_id', 'name']
+    assert.deepEqual jwt.verify(tokens[i], key).user, row.user
+
+# Rate limiting must cover both endpoints, including trailing slashes, while
+# leaving another application's counters untouched. Check recovery after expiry.
+test 'authThrottle shares an IP window across configured POST routes only', (t) ->
+  # Start a fresh session for the identity lifecycle check.
+  start = ->
+    app = application authThrottle: {paths: ['/users', '/login'], windowMs: 300, limit: 2}
+    app.post '/users', -> yes
+    app.post '/login', -> yes
+    app.get '/login', -> yes
+    t.after -> app.stop()
+    address = waitForIt app.start()
+    (path, method = 'POST') ->
+      result = waitForIt fetch "http://127.0.0.1:#{address.port}#{path}", {method}
+      waitForIt result.json()
+      result
+  a = waitForIt start()
+  b = waitForIt start()
+  assert.equal (waitForIt a '/users').status, 200
+  assert.equal (waitForIt a '/LOGIN/').status, 200
+  limited = waitForIt a '/login'
+  assert.equal limited.status, 429
+  assert.equal limited.headers.get('retry-after'), '1'
+  assert.equal (waitForIt a '/login', 'GET').status, 200
+  assert.equal (waitForIt b '/users').status, 200
+  waitForIt setTimeout 320
+  assert.equal (waitForIt a '/users').status, 200
+
+# Reject broken auth settings before any socket opens. No fallback key is used.
+test 'bearer settings validate account type, index, key, subject and selected fields', ->
+  key = newKey()
+  # Use a deliberately separate account blueprint to test the configuration boundary.
+  blueprint Guest inheritsFrom Account
+    @email 'email'
+    @password 'password'
+  # Change one bearer option at a time, leaving the key and owner constant.
+  config = (options) -> bearer Object.assign {key, account: User}, options
+  assert.equal JSON.stringify(config({})), '{}'
+  assert.throws (-> config key: 'short'), /key/
+  assert.throws (-> config account: Model), /Account/
+  assert.throws (-> config account: Guest), /unique/
+  assert.throws (-> config lifetime: '1000'), /lifetime/
+  assert.throws (-> config subject: 'exp._id'), /subject/
+  assert.throws (-> config fields: ['_id', 'password']), /scalar/
+  assert.throws (-> application auth: config({}), database: memory()), /collection/
+  assert.throws (-> application auth: {}), /bearer/
+  assert.throws (-> application authThrottle: {paths: ['/users'], limit: 0}), /limit/

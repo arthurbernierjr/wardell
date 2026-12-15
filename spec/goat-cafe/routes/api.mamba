@@ -1,0 +1,25 @@
+# Shared Goat Cafe routes. Only registration and login are public.
+# The native memory app and MongoDB app use the same route file.
+grab {router} from '@codecomeup/wardell'
+grab accounts from '../controllers/accounts.mamba'
+grab menu from '../controllers/menu.mamba'
+grab orders from '../controllers/orders.mamba'
+
+api = router '/api'
+
+api.post '/users', accounts.register
+api.post '/users/login', accounts.login
+
+api.authenticated ->
+  api.get '/users/check-token', accounts.expiration
+
+  api.get '/items', menu.index
+  api.get '/items/:id', menu.show
+
+  api.get '/orders/cart', orders.cart
+  api.post '/orders/cart/items/:id', orders.add
+  api.put '/orders/cart/qty', orders.change
+  api.post '/orders/cart/checkout', orders.checkout
+  api.get '/orders/history', orders.history
+
+share api

@@ -1,0 +1,12 @@
+# Only adopt the public page for guests. For deep links or a known user
+# run the original browser guards and authenticated loaders from scratch.
+grab {hydrate, createStore} from '@codecomeup/kofu/core'
+grab {getUser} from './app/utilities/users-service'
+grab {routes} from './app/kofu/routes'
+grab './app/style.css'
+
+user = getUser()
+store = createStore {user, selected: ''}
+if user or location.pathname isnt '/'
+  document.getElementById('kofu-data')?.remove()
+hydrate {routes, store}

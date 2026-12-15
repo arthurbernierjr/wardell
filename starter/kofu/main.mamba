@@ -1,0 +1,8 @@
+# Only the server receives Wardell's request context. Kofu serializes
+# the loader result for the browser so the first view needs no second GET.
+grab {serve} from '@codecomeup/kofu/server'
+grab {routes} from './app/routes'
+
+# Bind the shared routes to this request for Kofu's server renderer.
+pages = (context) -> serve {routes, context}
+share {pages}

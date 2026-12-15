@@ -1,0 +1,157 @@
+# Build a self-contained handbook. Only explicitly selected guides and their
+# linked MambaScript examples go into dist. Never serve the source checkout.
+grab fs from 'node:fs'
+grab path from 'node:path'
+grab {marked} from 'marked'
+grab {sections, introductions} from './guides'
+grab {illustration} from './illustrations'
+grab {cs2js} from 'mambascript'
+grab manifest from '../package.json'
+
+root = path.resolve __dirname, '..'
+out = path.join __dirname, 'dist'
+# Empty only the generated folder so removed examples do not survive a build.
+fs.rmSync out, {recursive: yes, force: yes}
+fs.mkdirSync out, recursive: yes
+# Write only selected handbook output to the build folder.
+write = (name, text) -> fs.writeFileSync path.join(out, name), text
+# Load author-maintained source as UTF-8, preserving code and punctuation.
+read = (name) -> fs.readFileSync path.join(root, name), 'utf8'
+# Escape text before embedding labels and source listings in HTML.
+escape = (value) -> value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+pages = sections.flatMap (group) -> group[1]
+urls = make Map()
+forEvery [routeName, shortLabel, sourceFile] in pages
+  urls.set sourceFile, routeName + '.html'
+  if sourceFile.endsWith '/README.md'
+    urls.set path.dirname(sourceFile), routeName + '.html'
+
+# Keep each section in reading order. The same navigation folds up on phones.
+navigation = (active) ->
+  blocks = []
+  forEvery [title, guides] in sections
+    links = []
+    forEvery [id, label] in guides
+      state = if active is id then ' aria-current="page"' otherwise ''
+      links.push "<a href='#{id}.html'#{state}>#{escape label}</a>"
+    blocks.push "<section><h2>#{title}</h2>#{links.join ''}</section>"
+  blocks.join ''
+
+# Keep each example readable as an ordered list without styling or motion.
+diagram = (guide) ->
+  steps = []
+  forEvery at in [4, 6, 8]
+    steps.push "<li><b>#{escape guide[at]}</b><span>#{escape guide[at + 1]}</span></li>"
+  "<figure><figcaption>#{escape guide[3]}</figcaption>#{illustration guide[0]}<ol>#{steps.join ''}</ol></figure>"
+
+# One HTML document per route. Native links, details and headings work offline.
+layout = (id, title, body) ->
+  nav = navigation id
+  contents = []
+  forEvery entry in Array.from(body.matchAll /<h2 id='([^']+)'>(.*?)<\/h2>/g)
+    contents.push "<a href='##{entry[1]}'>#{entry[2]}</a>"
+  toc = if contents.length > 1 then "<details class='jump'><summary>On this page</summary>#{contents.join ''}</details>" otherwise ''
+  lead = if id is 'source' then '' otherwise "<p class='lead'>#{escape introductions[id]}</p>"
+  body = body.replace '</h1>', -> '</h1>' + lead + toc
+  """
+  <!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>#{escape title} · Wardell</title><link rel="stylesheet" href="style.css">
+  <link rel="icon" href="mark.svg"></head><body>
+  <a class="skip" href="#guide">Skip to guide</a>
+  <header><a href="index.html"><img alt="" width="39" height="34" src="mark.svg">Wardell</a>
+  <small>v#{manifest.version}</small>
+  <button id="find" type="button" aria-haspopup="dialog" hidden>Search <kbd>/</kbd></button></header>
+  <dialog aria-labelledby="lookup"><div class="query"><label id="lookup" for="term">Search Wardell</label><button id="close" type="button">Close</button></div>
+  <input type="search" id="term" autocomplete="off" placeholder="Try MongoDB or status codes">
+  <p role="status" id="matches"></p><div id="results"></div></dialog>
+  <div class="shell"><nav aria-label="Guides">#{nav}</nav>
+  <details class="menu"><summary>Browse guides</summary>#{nav}</details>
+  <main id="guide"><div class="series">MambaScript &nbsp; / &nbsp; Server framework</div>
+  #{body}<footer><a href="https://codecomeup.com/">Code Come Up by Big Poppa Code</a><a href="https://mambascript.org/docs/">MambaScript</a><a href="https://kofu.codecomeup.com/">Kofu</a><a href="https://codecomeup.com/learn/">Learn</a></footer></main></div>
+  <script src="guide.js" defer></script>
+  </body></html>
+  """
+
+# Make source links useful in a static build. Only include ordinary MambaScript
+# files within the checkout. Escape their contents instead of evaluating them.
+example = (file) ->
+  unless /^(src|starter|examples|spec|tests)\/[A-Za-z0-9_./-]+\.mamba$/.test file
+    panic make Error "Unmapped guide link #{file}"
+  full = path.join root, file
+  unless fs.realpathSync(full) is full and fs.statSync(full).isFile()
+    panic make Error "Expected a regular source file #{file}"
+  name = 'source-' + file.replaceAll('/', '-') + '.html'
+  title = path.basename file
+  body = "<h1>#{title}</h1><p>#{escape file}</p><pre><code>#{escape read file}</code></pre>"
+  write name, layout('source', title, body)
+  name
+
+# Rewrite local links to the actual built page. Resolve source directories to
+# an index of their direct examples. The compiler checkout is never linked.
+link = (file, href) ->
+  return href if /^https?:/.test href
+  [relative, anchor] = href.split '#'
+  target = path.normalize path.join(path.dirname(file), relative)
+  url = urls.get target
+  unless url
+    if target in ['spec/goat-cafe/controllers', 'spec/goat-cafe/models']
+      url = 'directory-' + path.basename(target) + '.html'
+      entries = []
+      forEvery name in fs.readdirSync(path.join(root, target)) when name.endsWith '.mamba'
+        entries.push "<p><a href='#{example target + '/' + name}'>#{name}</a></p>"
+      write url, layout('source', target, "<h1>#{target}</h1>" + entries.join(''))
+    otherwise
+      url = example target
+    urls.set target, url
+  if anchor then url + '#' + anchor otherwise url
+
+# Stable heading IDs keep the reference deep-linkable from starter guides.
+heading = (full, level, title) ->
+  slug = title.replace(/<[^>]+>/g, '').toLowerCase().replace(/[^a-z0-9 -]/g, '').trim().replaceAll ' ', '-'
+  "<h#{level} id='#{slug}'>#{title}</h#{level}>"
+
+# Keep a searchable paragraph for each section. The index travels with the
+# static site, including when someone opens a downloaded copy offline.
+entries = []
+# Three predictions based on the actual starter tests. No network or database.
+practice = """
+<div class="practice" hidden>
+  <div class="series">Try a request · local simulation</div>
+  <h2 id="predict">Will this save a note?</h2>
+  <p>The list starts with one note. Save “Learn Wardell” twice, then try a blank title. Predict the status before each click.</p>
+  <div class="choices"><button data-title="Learn Wardell">Save title</button><button data-title="   ">Try blank</button><button id="reset">Reset</button></div>
+  <output aria-live="polite">1 note · Waiting for a request</output>
+  <a href="diagnostics.html">Compare with real HTTP requests →</a>
+</div>
+"""
+
+# Render the original guides, leaving historical milestone logs in the repo.
+render = (guide, index) ->
+  [id, label, file] = guide
+  source = read file
+  html = marked.parse source
+  html = html.replace /href="([^"]+)"/g, (full, href) -> "href='#{link file, href}'"
+  html = html.replace /<h([2-4])>(.*?)<\/h[2-4]>/g, heading
+  entries.push [id + '.html',label,source.slice(0,240).replace(/[#\[\]*]/g,' ')]
+  forEvery match in Array.from html.matchAll /<h2 id='([^']+)'>(.*?)<\/h2>([\s\S]*?)(?=<h2 |$)/g
+    text = match[3].replace(/<pre>[\s\S]*?<\/pre>/g,' ').replace(/<[^>]+>/g,' ').replace(/\s+/g,' ')
+    entries.push [id + '.html#' + match[1],label + ' / ' + match[2].replace(/<[^>]+>/g,''),text]
+  split = html.indexOf('</h1>') + 5
+  body = html.slice(0, split) + diagram(guide) + html.slice(split)
+  if id is 'index'
+    body = body.replace '</figure>', -> '</figure>' + practice
+  if index > 0
+    prev = pages[index - 1]
+    body += "<a class='next' href='#{prev[0]}.html'>← #{escape prev[1]}</a> "
+  next = pages[index + 1]
+  if next
+    body += "<a class='next' href='#{next[0]}.html'>Next &nbsp; → &nbsp; #{escape next[1]}</a>"
+  write id + '.html', layout(id, label, body)
+
+pages.forEach render
+client = cs2js read('site/client.mamba'), {typeCheck:'error',bare:yes}
+write 'guide.js', "window.wardellIndex = #{JSON.stringify entries}\n" + client
+write 'style.css', read 'site/style.css'
+write 'mark.svg', read 'site/mark.svg'
+present "Built #{pages.length} Wardell guides"

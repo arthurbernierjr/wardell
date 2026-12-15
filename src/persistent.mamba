@@ -1,0 +1,105 @@
+# Persistent adapters share model hydration, validation and revision rules.
+# The store must implement one atomic replace with every supplied guard.
+grab {schemaFor} from './schema'
+grab {queries} from './relations'
+grab {predicate, attributes, matches, conflict, encode, revision, patch, keyedWrite} from './records'
+
+# Create an application-bound model API. Fetch the current table at call time
+# so the same collection facade works after a graceful restart.
+collection = (Owner, sources, check, store, ticket = (-> nothing)) ->
+  {one, many, batch} = store
+  schema = schemaFor Owner
+  issued = make WeakMap()
+
+  # Keep the raw version private for guarded replacement. The caller may
+  # freely modify a returned model without changing the stored snapshot.
+  read = (row) ->
+    return nothing unless row
+    model = make Owner row
+    issued.set model, {id: row._id, version: row.__v, ticket: ticket(), row}
+    model
+
+  # A query accepts scalar equality only. Reject unknown fields before I/O.
+  findOne = (values) ->
+    filter = predicate schema, values
+    read waitForIt one filter
+  # Look up by ID using the same normalization and hydration as findOne.
+  find = (id) -> findOne _id: id
+
+  query = queries Owner, sources, {one, many, batch, read}
+
+  # Encode each validated record before insertion so every engine preserves
+  # the same canonical string IDs and managed timestamps.
+  create = (values) ->
+    row = encode schema, make Owner(attributes(schema, values)), missing, check
+    waitForIt store.insert row
+    read row
+
+  # Replace only the exact revision originally read, under the full guard.
+  # If the write loses a race, replay only against the original ID and only
+  # with explicit retry budget. A checkout never follows a customer's new cart.
+  revise = (record, change, options = {}) ->
+    {id, budget, guard} = revision Owner, issued, record, change, options
+    origin = issued.get record
+    # A rolled-back version number can be reused by the next committed edit.
+    conflict() if origin.ticket and not origin.ticket.committed and (not origin.ticket.active or origin.ticket isnt ticket())
+    current = origin.row
+    loop
+      conflict() unless current and matches current, guard
+      candidate = make Owner current
+      result = change candidate
+      panic make TypeError 'Return the edited record' unless result is candidate
+      row = encode schema, candidate, current, check
+      filter = Object.assign {}, guard, {_id: id, __v: current.__v}
+      return read row if waitForIt store.replace filter, row, current
+      conflict() unless budget > 0
+      budget -= 1
+      current = waitForIt one _id: id
+    return
+
+  # An update applies a validated patch to the current revision.
+  update = (id, values) ->
+    changes = attributes schema, values
+    record = waitForIt find id
+    return nothing unless record
+    revise record, patch Owner, changes
+
+  # An existing match keeps its original identity. Concurrent creators race
+  # on the database unique index. Read a winner only if the selector matches,
+  # so an unrelated unique-key collision remains an error.
+  keyed = (selector, values, replace) ->
+    {filter, fields, changes} = keyedWrite schema, selector, values
+    current = waitForIt one filter
+    unless current
+      attempt
+        return waitForIt create Object.assign fields, changes
+      onFail error
+        panic error unless error.code is 11000
+        current = waitForIt one filter
+        panic error unless current
+    record = read current
+    return record unless replace
+    revise record, patch(Owner, changes), guard: filter, retries: 3
+
+  # An exact string ID can delete at most one document.
+  remove = (id) ->
+    filter = predicate schema, {_id: id}
+    store.remove filter
+
+  Object.freeze
+    create: create
+    find: find
+    findOne: findOne
+    where: query.where
+    withRelation: query.withRelation
+    select: query.select
+    all: query.all
+    update: update
+    delete: remove
+    # On a competing insert, reconcile the existing row with the requested changes.
+    upsert: (selector, values) -> keyed selector, values, yes
+    # Reuse the winning insert without replacing the winner's data.
+    findOrCreate: (selector, values = {}) -> keyed selector, values, no
+    revise: revise
+
+share {collection}

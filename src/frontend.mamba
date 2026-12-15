@@ -1,0 +1,73 @@
+# Serve the browser build after every application route. Only an eligible
+# browser navigation can receive the HTML shell for an unknown path.
+grab path from 'node:path'
+grab {realpath, stat} from 'node:fs/promises'
+
+# Reject hidden path segments and platform-specific path separators. URL
+# decoding happens once, before checking the API boundary or looking up a file.
+visible = (name) ->
+  return no if /[\\\x00-\x1f\x7f]/.test name
+  name.split('/').every (part) -> not part.startsWith '.'
+
+# Resolve links in a trusted build directory, then check the actual target
+# before serving it. Missing assets leave the normal JSON 404 in charge.
+locate = (base, name) ->
+  attempt
+    file = waitForIt realpath path.join(base, name)
+    relative = path.relative base, file
+    return nothing if path.isAbsolute(relative) or not visible(relative.split(path.sep).join('/'))
+    return nothing unless (waitForIt stat file).isFile()
+    file
+  onFail issue
+    return nothing if issue.code in ['ENOENT', 'ENOTDIR', 'ELOOP']
+    panic issue
+
+# Keep excluded prefixes segment-aware. Excluding /api still allows /apiary.
+prefixes = (except) ->
+  paths = if Array.isArray except then except.slice() otherwise [except]
+  paths.push '/_wardell'
+  paths.map (prefix) ->
+    unless typeof prefix is 'string' and /^\/[A-Za-z0-9_~-]+(?:\/[A-Za-z0-9_~-]+)*\/?$/.test prefix
+      panic make TypeError 'Expected a frontend exclusion such as /api'
+    prefix.toLowerCase().replace /\/$/, ''
+
+# app.frontend 'public', fallback: 'index.html', except: '/api'
+# Resolve a relative directory once at registration, before any request.
+frontend = (directory, options = {}) ->
+  unless typeof directory is 'string' and directory.trim() and not directory.includes '\x00'
+    panic make TypeError 'Expected a frontend build directory'
+  root = path.resolve directory
+  panic make TypeError 'Use a dedicated frontend directory' if path.dirname(root) is root or root is process.cwd()
+  unless options and Object.getPrototypeOf(options) is Object.prototype
+    panic make TypeError 'Expected frontend options'
+  forEvery key in Object.keys options
+    panic make TypeError "Unknown frontend option #{key}" unless key in ['fallback', 'except']
+  banned = prefixes options.except orElse '/api'
+  fallback = options.fallback
+  if fallback isnt missing
+    unless typeof fallback is 'string' and visible(fallback) and not path.isAbsolute(fallback) and /\.html?$/i.test fallback
+      panic make TypeError 'Expected a relative HTML fallback file'
+
+  (req, res, next) ->
+    return next() unless req.method in ['GET', 'HEAD']
+    url = decodeURIComponent(req.path).replace /\/{2,}/g, '/'
+    return next() unless visible url
+    lower = url.toLowerCase()
+    return next() if banned.some (prefix) -> lower is prefix or lower.startsWith prefix + '/'
+    attempt
+      base = waitForIt realpath root
+    onFail issue
+      return next() if issue.code in ['ENOENT', 'ENOTDIR']
+      panic issue
+    file = waitForIt locate base, url
+    unless file
+      return next() unless fallback and not path.extname url
+      res.vary 'Accept'
+      return next() unless req.accepts 'html'
+      file = waitForIt locate base, fallback
+    return next() unless file
+    res.sendFile file, (issue) ->
+      return unless issue
+      if issue.status is 404 then next() otherwise next issue
+
+share {frontend}

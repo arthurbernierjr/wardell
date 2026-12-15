@@ -1,0 +1,132 @@
+# Sign short-lived account identities. Keep signing material in an opaque
+# descriptor and resolve the current account on every protected request.
+grab jwt from 'jsonwebtoken'
+grab {createSecretKey} from 'node:crypto'
+grab {Account} from './models'
+grab {checkAccount, digest} from './credentials'
+grab {problem} from './responses'
+
+configs = make WeakMap()
+
+# Avoid ambiguous unitless strings. Numeric values always count seconds.
+seconds = (value) ->
+  if typeof value is 'string'
+    parts = /^([1-9][0-9]*)([smhd])$/.exec value
+    units = {s: 1, m: 60, h: 3600, d: 86400}
+    value = Number(parts[1]) * units[parts[2]] if parts
+  unless Number.isSafeInteger(value) and value > 0
+    panic make TypeError 'Use positive seconds or a lifetime such as 24h'
+  value
+
+# bearer accepts the cafe's user._id subject and other single-level aliases.
+# A profile contains only familiar public scalar fields. Applications can
+# narrow the list to just _id or explicitly opt into other scalar columns.
+bearer = (options) ->
+  unless options and Object.getPrototypeOf(options) is Object.prototype
+    panic make TypeError 'Expected bearer settings'
+  forEvery key in Object.keys options
+    unless key in ['key', 'account', 'subject', 'lifetime', 'unauthorized', 'fields']
+      panic make TypeError "Unknown bearer option #{key}"
+  owner = options.account
+  unless typeof owner is 'function' and owner.prototype areYouA Account
+    panic make TypeError 'Expected an Account blueprint'
+  schema = checkAccount owner
+  secret = options.key
+  unless typeof secret is 'string' and Buffer.byteLength(secret.trim()) >= 32
+    panic make TypeError 'Configure a random signing key with at least 32 bytes'
+  key = createSecretKey Buffer.from secret
+  lifetime = seconds options.lifetime orElse '24h'
+  subject = options.subject orElse 'user._id'
+  unless typeof subject is 'string' and /^[A-Za-z][A-Za-z_0-9]*\._id$/.test subject
+    panic make TypeError 'Expected a subject such as user._id'
+  label = subject.split('.')[0]
+  if label of Object.prototype or label in ['iat', 'exp', 'nbf', 'aud', 'iss', 'sub', 'jti', 'toJSON']
+    panic make TypeError 'Reserved subject name'
+  unauthorized = options.unauthorized orElse 'Unauthorized'
+  panic make TypeError 'Expected unauthorized message' unless typeof unauthorized is 'string'
+  # A subject may include a public name or timestamp, never a digest or relation.
+  allowed = (name) ->
+    return yes if name in ['_id', '__v'] or (schema.timestamps and name in ['createdAt', 'updatedAt'])
+    Object.hasOwn(schema.fields, name) and schema.fields[name].kind in ['text', 'integer', 'email', 'boolean']
+  defaults = ['_id', 'name', 'email', 'createdAt', 'updatedAt', '__v'].filter allowed
+  fields = options.fields orElse defaults
+  unless Array.isArray(fields) and fields.includes('_id') and fields.every((name) -> typeof name is 'string' and allowed name)
+    panic make TypeError 'Select public scalar account fields including _id'
+  descriptor = Object.freeze {}
+  configs.set descriptor, {owner, key, lifetime, label, unauthorized, fields: fields.slice()}
+  descriptor
+
+# Extract a single well-formed bearer credential. Invalid tokens become a 401.
+# Keep database work outside the catch so an outage is never a bad login.
+decode = (req, config) ->
+  header = req.headers.authorization
+  return nothing unless typeof header is 'string'
+  match = /^Bearer +([^\s,]+)$/i.exec header
+  return nothing unless match
+  attempt
+    claims = jwt.verify match[1], config.key, algorithms: ['HS256']
+  onFail
+    return nothing
+  now = Math.floor Date.now() / 1000
+  unless Number.isSafeInteger(claims.iat) and Number.isSafeInteger(claims.exp) and claims.iat <= now and now < claims.exp and claims.exp - claims.iat <= config.lifetime
+    return nothing
+  user = claims[config.label]
+  return nothing unless user and typeof user._id is 'string' and user._id.length
+  {id: user._id, expiresAt: make Date(claims.exp * 1000)}
+
+# Native stores apply this check at the last write boundary, including patches
+# and guarded revisions. It is scoped to the account configured for this app.
+writeRule = (descriptor) ->
+  config = configs.get descriptor
+  return missing unless config
+  (owner) ->
+    return missing unless owner is config.owner
+    (row) ->
+      unless digest row.password
+        panic make TypeError 'Use Account.register to store a password'
+      unless typeof row.email is 'string' and row.email.trim().length
+        panic make TypeError 'Expected an account email'
+      return
+
+# A shared router can serve different apps. Build a scoped guard and projection
+# for each app so neither the signing key nor a live account crosses stores.
+identityFor = (descriptor, collection) ->
+  return nothing if descriptor is missing
+  config = configs.get descriptor
+  panic make TypeError 'Expected auth from bearer()' unless config
+  {owner, fields, label, lifetime, key, unauthorized} = config
+  people = collection(owner).select fields...
+  # Copy only configured claims from storage so a later edit cannot change the token payload.
+  profile = (account) ->
+    result = {}
+    result[name] = account[name] forEvery name in fields when Object.hasOwn account, name
+    result
+
+  # Only sign the account proven during this same request. Projection values
+  # come from storage, never from the body or later edits to the account.
+  issue = (state, claims) ->
+    user = state.proof
+    requested = claims?[label]
+    panic problem 401, unauthorized if state.proofTicket and not state.proofTicket.committed
+    unless user and requested and requested._id is user._id
+      panic problem 401, unauthorized
+    body = {}
+    selected = {}
+    forEvery name in fields when Object.hasOwn(requested, name) and Object.hasOwn(user, name)
+      selected[name] = user[name]
+    body[label] = selected
+    jwt.sign body, key, algorithm: 'HS256', expiresIn: lifetime
+
+  # Look up the subject even when an upstream middleware assigned req.user.
+  # Deleting a customer must revoke access on their next protected request.
+  guard = (req, res, next) ->
+    token = decode req, config
+    panic problem 401, unauthorized unless token
+    user = waitForIt people.find token.id
+    panic problem 401, unauthorized unless user
+    req.user = user
+    req.exp = token.expiresAt
+    next()
+  {owner, profile, issue, guard}
+
+share {identityFor, bearer, writeRule}

@@ -1,0 +1,51 @@
+# Snapshot the supplied settings once. A factory can build two independent
+# applications without assigning process.env or installing a dotenv loader.
+grab {randomBytes} from 'node:crypto'
+
+# env settings -> a small read-only configuration API. Never put the value of
+# a misconfigured database URL or signing key into a diagnostic.
+env = (settings = process.env) ->
+  unless settings and typeof settings is 'object' and not Array.isArray settings
+    panic make TypeError 'Expected environment settings'
+  values = make Map Object.entries settings
+  temporary = make Map()
+
+  # Ignore inherited settings. Preserve significant whitespace in credentials.
+  get = (name, fallback) ->
+    unless typeof name is 'string' and /^[A-Za-z_][A-Za-z_0-9]*$/.test name
+      panic make TypeError 'Expected an environment variable name'
+    value = values.get name
+    return fallback if value is missing
+    panic make TypeError "Expected text in #{name}" unless typeof value is 'string'
+    value
+
+  # Required values must contain at least one non-whitespace character.
+  required = (name) ->
+    value = get name
+    panic make Error "Configure #{name} before starting Wardell" unless value?.trim()
+    value
+
+  # Generate one key per name and snapshot only for explicit local modes.
+  # Persistent applications should call required instead.
+  secretOrTemporary = (name) ->
+    supplied = get name
+    return supplied if supplied?.trim()
+    unless get('NODE_ENV') in ['development', 'test']
+      return required name
+    temporary.set name, randomBytes(32).toString('hex') unless temporary.has name
+    temporary.get name
+
+  # Port zero lets the OS allocate a free listener for tests and local demos.
+  port = (name = 'PORT', fallback = 0) ->
+    raw = get name
+    value = fallback
+    if raw isnt missing
+      panic make TypeError "#{name} must contain only digits" unless /^\d+$/.test raw
+      value = Number raw
+    unless Number.isInteger(value) and 0 <= value <= 65535
+      panic make RangeError "#{name} must be between 0 and 65535"
+    value
+
+  Object.freeze {get, required, secretOrTemporary, port}
+
+share {env}

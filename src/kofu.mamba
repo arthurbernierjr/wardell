@@ -1,0 +1,93 @@
+# Resolve the app's installed Kofu compiler only for a full-stack project.
+# A build publishes a matching server, browser entry and asset manifest together.
+grab fs from 'node:fs'
+grab {join, resolve} from 'node:path'
+grab {createRequire} from 'node:module'
+
+# Check required files before switching the active build or opening a listener.
+entry = (folder) ->
+  manifest = JSON.parse fs.readFileSync(join(folder, 'manifest.json'), 'utf8')
+  unless manifest.script is '/client.js' and (not manifest.style or manifest.style is '/client.css')
+    panic make Error 'Invalid Kofu asset manifest'
+  files = ['main.js', 'public/client.js']
+  files.push 'public/client.css' if manifest.style
+  forEvery file in files
+    panic make Error "Invalid Kofu output #{file}" unless fs.lstatSync(join(folder, file)).isFile()
+  manifest
+
+# A failed compile leaves the previous release available, including its CSS.
+build = (root = process.cwd()) ->
+  root = resolve root
+  forEvery file in ['main.mamba', 'client.mamba']
+    panic make Error "Missing #{file}. Run wardell build from a Kofu project." unless fs.existsSync join(root, file)
+  actions = join root, 'api'
+  if fs.existsSync(actions) and fs.readdirSync(actions).some((file) -> file.endsWith '.server.mamba')
+    panic make Error 'Wardell owns API writes. Use Wardell routes instead of Kofu server actions.'
+  local = createRequire join(root, 'package.json')
+  {buildApp} = local '@codecomeup/kofu/server/build'
+  parent = join root, '.wardell'
+  fs.mkdirSync parent, recursive: yes
+  panic make Error 'Expected a local .wardell directory' unless fs.lstatSync(parent).isDirectory()
+  folder = fs.mkdtempSync join(parent, 'build-')
+  attempt
+    waitForIt buildApp {root, outdir: folder}
+    entry folder
+    pointer = join folder, 'ready.json'
+    fs.writeFileSync pointer, JSON.stringify folder.slice(parent.length + 1)
+    fs.renameSync pointer, join(parent, 'current.json')
+    present 'Built Kofu pages and browser assets in .wardell'
+    folder
+  onFail issue
+    fs.rmSync folder, recursive: yes, force: yes
+    panic issue
+
+# app.kofu context: (request) -> {list: notes.index}
+# Only page data returned by a loader belongs in the hydration payload.
+# Resolve lazily so routes and seed work on a clean checkout.
+integration = (settings = {}) ->
+  parent = resolve settings.root orElse process.cwd(), '.wardell'
+  context = settings.context orElse -> {}
+  panic make TypeError 'Expected a Kofu context function' unless typeof context is 'function'
+  router = nothing
+  assets = nothing
+  styled = no
+  # Read the completed build pointer at startup so a failed build never becomes a page.
+  prepare = ->
+    pointer = join parent, 'current.json'
+    unless fs.existsSync pointer
+      panic make Error 'Missing Kofu build. Run wardell build before wardell start.'
+    name = JSON.parse fs.readFileSync(pointer, 'utf8')
+    unless typeof name is 'string' and /^build-[A-Za-z0-9]{6}$/.test name
+      panic make Error 'Invalid Kofu build. Run wardell build again.'
+    folder = join parent, name
+    unless fs.lstatSync(parent).isDirectory() and fs.lstatSync(folder).isDirectory()
+      panic make Error 'Expected a local Kofu build directory'
+    manifest = entry folder
+    {pages} = require join(folder, 'main.js')
+    panic make Error 'Share a pages function in main.mamba' unless typeof pages is 'function'
+    assets = join folder, 'public'
+    styled = manifest.style
+    unless process.env.KOFU_ORIGIN and process.env.KOFU_SESSION_KEY
+      panic make Error 'Set KOFU_ORIGIN and KOFU_SESSION_KEY before starting Kofu pages.'
+    router = pages context
+    panic make Error 'Expected pages to return Kofu middleware' unless typeof router is 'function'
+  # Wardell owns writes, JSON, health checks and unknown API paths.
+  handler = (req, res, next) ->
+    return next() unless req.method in ['GET', 'HEAD']
+    # Scope sendFile to public so Express can still reject hidden paths.
+    if req.path in ['/client.js', '/client.css']
+      return next() if req.path is '/client.css' and not styled
+      res.set 'X-Content-Type-Options', 'nosniff'
+      res.set 'Cache-Control', 'public, max-age=0, must-revalidate'
+      return res.sendFile req.path.slice(1), root: assets, cacheControl: no
+    otherwise
+      return next() unless req.accepts 'html'
+      attempt
+        path = decodeURIComponent req.path
+      onFail
+        return next()
+      return next() if /^\/+(?:api|_wardell|_kofu)(?:\/|$)/i.test path
+    router req, res, next
+  {prepare, handler}
+
+share {integration, build}

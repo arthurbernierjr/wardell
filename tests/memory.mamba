@@ -1,0 +1,196 @@
+# Integration tests use the installed API, the actual cafe blueprints, seed
+# and cart service. Each app owns fresh records even when adapter settings match.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {application, Model} from '@codecomeup/wardell'
+grab {memory} from '@codecomeup/wardell/data'
+grab Category from '../spec/goat-cafe/models/Category.mamba'
+grab Item from '../spec/goat-cafe/models/Item.mamba'
+grab User from '../spec/goat-cafe/models/User.mamba'
+grab Order from '../spec/goat-cafe/models/Order.mamba'
+grab Line from '../spec/goat-cafe/models/LineItem.mamba'
+grab Cart from '../spec/goat-cafe/services/Cart.mamba'
+grab seed from '../spec/goat-cafe/database/seed.mamba'
+
+# Reusing a descriptor exercises the per-app allocation boundary.
+database = memory()
+# Reuse one adapter descriptor to detect data shared between separate apps.
+cafe = -> application {database, models: [Category, Item, Order, User]}
+# Recognize an optimistic write conflict by its public status.
+conflict = (error) -> error.status is 409
+# Check the adapter's common duplicate code independently of error prose.
+duplicate = (error) -> error.code is 11000
+
+# A nested async task must see the selected app and restore the previous one.
+test 'concurrent application scopes keep identical models and emails independent', ->
+  a = cafe()
+  b = cafe()
+  assert.throws (-> User.all()), /app.run/
+  assert.throws (-> a.collection Line), /No collection/
+  assert.throws (-> application database: {}), /adapter/
+  # Run simultaneous work with the same blueprints but separate application scopes.
+  exercise = (app, label) -> app.run ->
+    User.create name: label, email: 'same@example.com'
+    waitForIt Promise.resolve()
+    assert.equal User.all()[0].name, label
+    child = cafe()
+    waitForIt child.run ->
+      waitForIt Promise.resolve()
+      assert.deepEqual User.all(), []
+    assert.equal User.all()[0].name, label
+  waitForIt Promise.all [exercise(a, 'A'), exercise(b, 'B')]
+  assert.throws (-> User.all()), /app.run/
+
+# CRUD operations maintain ID, revision, public JSON and the unique email index.
+test 'normalized data survives round trips and deleted keys can be reused', ->
+  users = cafe().collection User
+  entry = users.create name: ' Ann ', email: ' A@EXAMPLE.COM ', password: 'test-hash'
+  assert.match entry._id, /^[a-f0-9]{24}$/
+  assert.equal entry.__v, 0
+  assert.equal entry.name, 'Ann'
+  assert.equal users.findOne(email: ' A@example.com ').password, 'test-hash'
+  assert.equal JSON.parse(JSON.stringify(entry)).password, missing
+  assert.throws (-> users.create email: 'a@example.com'), duplicate
+  entry.name = 'Local edit'
+  assert.equal users.find(entry._id).name, 'Ann'
+  edited = users.update entry._id, name: ' Ana '
+  assert.equal edited.name, 'Ana'
+  assert.equal edited.__v, 1
+  assert.equal edited.createdAt, entry.createdAt
+  assert.equal edited.password, 'test-hash'
+  assert.equal users.delete(entry._id), yes
+  assert.equal users.delete(entry._id), no
+  assert.equal users.find(entry._id), nothing
+  assert.equal users.update(entry._id, {name: 'Gone'}), nothing
+  assert.notEqual users.create(email: 'a@example.com')._id, entry._id
+
+# Selectors copy scalar values and preserve deterministic ordering on ties.
+test 'filter, sort and rerun a query without exposing stored rows', ->
+  items = cafe().collection Item
+  items.create name: 'Tea', category: 'hot', priceCents: 250
+  items.create name: 'Cocoa', category: 'hot', priceCents: 250
+  items.create name: 'Tea', category: 'cold', priceCents: 150
+  filter = category: 'hot'
+  query = items.where filter
+  filter.category = 'cold'
+  assert.deepEqual _.pluck(query.ascending('priceCents', 'name'), 'name'), ['Cocoa', 'Tea']
+  assert.deepEqual _.pluck(query.latest('priceCents', 'name'), 'name'), ['Tea', 'Cocoa']
+  items.create name: 'Coffee', category: 'hot', priceCents: 150
+  assert.equal query.all().length, 3
+  assert.equal items.findOne(name: 'Water'), nothing
+  assert.throws (-> query.latest 'unknown'), /query/
+  assert.throws (-> items.where name: {op: 'anything'}), /text/
+  assert.throws (-> items.create category: {name: 'hot'}), /ID/
+  assert.throws (-> items.create _id: 'override'), /write field/
+  assert.throws (-> items.create priceCents: -1), RangeError
+  assert.throws (-> items.upsert {}, {name: 'Oops'}), /selector/
+  assert.throws (-> items.findOrCreate {name: 'a'}, {name: 'b'}), /override/
+
+# A failed second constraint must leave the first constraint unchanged.
+test 'multiple unique keys move together, including compound keys with delimiters', ->
+  # Combine several unique keys so a rejected edit must leave all indexes intact.
+  blueprint Catalog inheritsFrom Model
+    @text 'code', unique: yes
+    @text 'label'
+    @text 'section'
+    @unique ['section', 'label']
+  table = (application {database, models: [Catalog]}).collection Catalog
+  a = table.create code: 'a', section: '1:2', label: '3'
+  b = table.create code: 'b', section: '1', label: '2:3'
+  assert.throws (-> table.update b._id, code: 'c', section: '1:2', label: '3'), duplicate
+  assert.equal table.find(b._id).__v, 0
+  assert.throws (-> table.create code: 'b'), duplicate
+  table.create code: 'c', section: 'x', label: 'y'
+  table.update a._id, code: 'd', section: 'other'
+  table.create code: 'a', section: '1:2', label: '3'
+  assert.equal table.all().length, 4
+
+# Enforce only one unpaid order, allowing multiple paid ones and other owners.
+test 'partial uniqueness is checked on inserts, edits, checkout and deletion', ->
+  orders = cafe().collection Order
+  selector = user: 'ann', isPaid: no
+  first = orders.findOrCreate selector
+  assert.equal orders.findOrCreate(selector)._id, first._id
+  assert.throws (-> orders.create user: 'ann'), duplicate
+  bob = orders.create user: 'bob'
+  assert.throws (-> orders.update bob._id, user: 'ann'), duplicate
+  paid = orders.update first._id, isPaid: yes
+  next = orders.create user: 'ann'
+  assert.throws (-> orders.update paid._id, isPaid: no), duplicate
+  orders.create user: 'ann', isPaid: yes
+  assert.equal orders.where(user: 'ann', isPaid: yes).all().length, 2
+  assert.equal orders.findOne(user: 'ann', isPaid: no, _id: paid._id), nothing
+  assert.equal orders.findOne(user: 'ann', isPaid: no, __v: 9), nothing
+  assert.equal orders.where(user: 'ann').all().length, 3
+  orders.delete next._id
+  assert.notEqual orders.findOrCreate(selector)._id, next._id
+
+# A stale pure transformation may rebase. It cannot cross a guard or an ID.
+test 'guarded revisions reject stale, redirected and cross-app records', ->
+  orders = cafe().collection Order
+  order = orders.create user: 'ann'
+  options = guard: {user: 'ann', isPaid: no}, retries: 1
+  # Replay an addition against a newer open cart to exercise bounded retry.
+  add = (draft) ->
+    draft.lineItems.push make Line item: {name: 'Tea', priceCents: 95}
+    draft
+  newer = orders.revise order, add
+  assert.throws (-> orders.revise order, add), conflict
+  combined = orders.revise order, add, options
+  assert.equal combined.totalCents(), 190
+  assert.equal combined.lineItems[0]._id, newer.lineItems[0]._id
+  assert.equal combined.__v, 2
+  assert.throws (-> orders.revise combined, add, guard: {user: 'bob'}), conflict
+  assert.throws (-> orders.revise combined, add, retries: -1), /retry/
+  assert.throws (-> orders.revise combined, (draft) -> waitForIt Promise.resolve draft), /synchronous/
+  # Try changing the managed revision inside the edit callback.
+  forge = (draft) ->
+    draft.__v += 1
+    draft
+  assert.throws (-> orders.revise combined, forge), /revision/
+  paid = orders.update order._id, isPaid: yes
+  replacement = orders.create user: 'ann'
+  assert.throws (-> orders.revise combined, add, options), conflict
+  paid._id = replacement._id
+  assert.throws (-> orders.revise paid, add, options), conflict
+  assert.throws (-> cafe().collection(Order).revise replacement, add, options), conflict
+  assert.equal orders.find(replacement._id).totalQty(), 0
+
+# Validate all edits before publishing and protect embedded quotes on read.
+test 'failed and detached edits cannot mutate an order or advance its revision', ->
+  orders = cafe().collection Order
+  row = orders.create user: 'ann', lineItems: [{item: {priceCents: 250}}]
+  line = row.lineItems[0]
+  line.qty = 3
+  assert.equal orders.find(row._id).totalCents(), 250
+  # Exceed the line quantity limit and verify the saved version stays unchanged.
+  invalid = (draft) ->
+    draft.lineItems[0].qty = 100
+    draft
+  assert.throws (-> orders.revise row, invalid), RangeError
+  assert.equal orders.find(row._id).__v, 0
+  assert.throws (-> orders.update row._id, lineItems: [line, line]), /duplicate embedded/
+  replaced = orders.update row._id, lineItems: [{item: {priceCents: 600}}]
+  assert.equal replaced.totalCents(), 600
+  assert.notEqual replaced.lineItems[0]._id, line._id
+  assert.equal replaced.__v, 1
+
+# Run the exact application seed and service without the original store.
+test 'reseeding preserves identities, snapshots and concurrent checkout semantics', ->
+  app = cafe()
+  waitForIt app.run ->
+    waitForIt seed()
+    burger = Item.findOne name: 'Hamburger'
+    waitForIt Promise.all [Cart.add('ann', burger._id), Cart.add('ann', burger._id)]
+    Item.update burger._id, priceCents: 800
+    paid = waitForIt Cart.checkout 'ann'
+    assert.equal paid.totalCents(), 1190
+    waitForIt seed()
+    assert.equal Category.all().length, 7
+    assert.equal Item.all().length, 22
+    assert.equal Item.find(burger._id).priceCents, 595
+    assert.equal Order.find(paid._id).totalQty(), 2
+    waitForIt Cart.add 'ann', burger._id
+    results = waitForIt Promise.allSettled [Cart.checkout('ann'), Cart.checkout('ann')]
+    assert.deepEqual _.pluck(results, 'status').sort(), ['fulfilled', 'rejected']
+    assert.equal Order.where(user: 'ann', isPaid: yes).all().length, 2

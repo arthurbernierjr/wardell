@@ -1,0 +1,9 @@
+# Keep the route table small enough to read alongside wardell routes.
+grab {router} from '@codecomeup/wardell'
+grab notes from '../controllers/notes.mamba'
+
+api = router '/api'
+api.get '/notes', notes.index
+api.post '/notes', notes.create
+
+share api

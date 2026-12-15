@@ -1,0 +1,268 @@
+# These tests run in their own Node process. Replace process resources
+# only for the current test and always restore cwd and signal handlers.
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab fs from 'node:fs'
+grab {join} from 'node:path'
+grab {tmpdir} from 'node:os'
+grab Module from 'node:module'
+grab processes from 'node:child_process'
+grab {EventEmitter} from 'node:events'
+grab timers from 'node:timers/promises'
+grab {frontend} from '../dist/frontend'
+grab scaffold from '../dist/scaffold'
+
+# Create a disposable tree and attach cleanup to the current test.
+sandbox = (t) ->
+  cwd = process.cwd()
+  root = fs.mkdtempSync join(tmpdir(), 'wd-test-')
+  process.chdir root
+  t.after ->
+    process.chdir cwd
+    fs.rmSync root, recursive: yes, force: yes
+  root
+
+# Register handlers on a private bus and run the actual CLI signal logic.
+signals = (t) ->
+  bus = make EventEmitter()
+  # Capture the selected process operation so the test can simulate its outcome.
+  intercept = (method) ->
+    original = process[method].bind process
+    # Route only the requested dependency to the test double.
+    redirect = (name, callback) ->
+      if name in ['SIGTERM', 'SIGINT'] then bus[method](name, callback) otherwise original name, callback
+    t.mock.method process, method, redirect
+  intercept 'once'
+  intercept 'off'
+  bus
+
+# File lookup must distinguish absent assets, filesystem errors and a
+# transfer that fails after the file was found.
+test 'static asset lookup supports missing roots and failed sends', (t) ->
+  root = sandbox t
+  dir = join root, 'assets'
+  assert.throws (-> frontend ''), /directory/
+  assert.throws (-> frontend root), /dedicated/
+  assert.throws (-> frontend dir, []), /options/
+  assert.throws (-> frontend dir, {other: no}), /Unknown/
+  serve = frontend dir
+  # Expose a middleware error or the fact that routing continued normally.
+  next = (err) -> err orElse 'next'
+  # Construct a GET request with an explicit path and HTML support.
+  request = (path) -> {method: 'GET', path, accepts: -> yes}
+  assert.equal (waitForIt serve request('/'), {}, next), 'next'
+  fs.mkdirSync dir
+  file = join dir, 'index.html'
+  fs.writeFileSync file, 'ok'
+  fs.symlinkSync 'loop', join(dir, 'loop')
+  forEvery path in ['/bad%5Cname', '/index.html/item', '/loop']
+    assert.equal (waitForIt serve request(path), {}, next), 'next'
+  nested = frontend file + '/missing'
+  assert.equal (waitForIt nested request('/'), {}, next), 'next'
+  invalid = frontend join(dir, 'loop')
+  waitForIt assert.rejects invalid(request('/'), {}, next), code: 'ELOOP'
+  waitForIt assert.rejects serve(request('/' + 'a'.repeat(300)), {}, next), code: 'ENAMETOOLONG'
+  fallback = frontend dir, fallback: 'missing.html'
+  assert.equal (waitForIt fallback request('/'), {vary: -> yes}, next), 'next'
+  forEvery status in [404, 500]
+    res = sendFile: (name, finish) -> finish {status}
+    result = waitForIt serve request('/index.html'), res, next
+    assert.deepEqual result, (if status is 404 then 'next' otherwise {status})
+
+# Use the real filesystem and substitute only the external build engine.
+# Its server module is supplied from memory, without writing JS fixtures.
+test 'Kofu validates manifests, local releases, assets and middleware', (t) ->
+  root = sandbox t
+  mode = 'bad'
+  # Populate the requested build output without invoking an external compiler.
+  compile = ({outdir}) ->
+    fs.mkdirSync join(outdir, 'public')
+    fs.writeFileSync join(outdir, 'public/client.js'), ''
+    fs.writeFileSync join(outdir, 'main.js'), ''
+    script = if mode is 'bad' then '/other' otherwise '/client.js'
+    fs.writeFileSync join(outdir, 'manifest.json'), JSON.stringify {script}
+    fs.mkdirSync join(outdir, 'public/client.css') if mode is 'style'
+  # Resolve fixture modules independently of the developer's current application.
+  local = (id) ->
+    assert.equal id, '@codecomeup/kofu/server/build'
+    buildApp: compile
+  t.mock.method Module, 'createRequire', -> local
+  {integration, build} = require '../dist/kofu'
+  fs.writeFileSync file, '' forEvery file in ['main.mamba', 'client.mamba']
+  fs.mkdirSync 'api'
+  fs.writeFileSync 'api/notes.server.mamba', ''
+  waitForIt assert.rejects build(), /API writes/
+  fs.renameSync 'api/notes.server.mamba', 'api/notes.mamba'
+  fs.mkdirSync 'outside'
+  fs.symlinkSync 'outside', '.wardell'
+  waitForIt assert.rejects build(), /local/
+  fs.unlinkSync '.wardell'
+  waitForIt assert.rejects build(), /manifest/
+  mode = 'ok'
+  folder = waitForIt build root
+  adapter = integration()
+  main = join folder, 'main.js'
+  assert.throws adapter.prepare, /pages function/
+  cached = require.cache[main]
+  # Return a number instead of middleware to verify rejection at startup.
+  cached.exports.pages = -> 1
+  thanos process.env.KOFU_SESSION_KEY
+  assert.throws adapter.prepare, /KOFU_ORIGIN/
+  process.env.KOFU_SESSION_KEY = require('node:crypto').randomBytes(32).toString 'hex'
+  process.env.KOFU_ORIGIN = 'http://127.0.0.1'
+  assert.throws adapter.prepare, /middleware/
+  # Forward the supplied page context through a minimal handler.
+  cached.exports.pages = (context) -> -> context()
+  adapter.prepare()
+  # Exercise method, path and content negotiation together at the page boundary.
+  rootRequest = (path, method, html) ->
+    req = {method, path, accepts: -> html}
+    res = {set: (-> yes), sendFile: (file) -> file}
+    adapter.handler req, res, (-> 'skip')
+  assert.equal rootRequest('/client.js', 'GET', yes), 'client.js'
+  assert.deepEqual rootRequest('/', 'GET', yes), {}
+  assert.equal rootRequest('/', 'GET', no), 'skip'
+  assert.equal rootRequest('/', 'POST', yes), 'skip'
+  forEvery path in ['/client.css', '/api/food', '/%']
+    assert.equal rootRequest(path, 'HEAD', yes), 'skip'
+  fs.mkdirSync join(folder, 'public/client.css')
+  fs.writeFileSync join(folder, 'manifest.json'), JSON.stringify({script: '/client.js', style: '/client.css'})
+  assert.throws adapter.prepare, /Invalid Kofu output/
+  fs.renameSync folder, 'saved'
+  fs.symlinkSync join(root, 'saved'), folder
+  assert.throws adapter.prepare, /local Kofu/
+
+# Two signals should map to the two shell exit codes. A factory that
+# never reaches listening must not print an address.
+test 'CLI forwards signals and reports shutdown failures', {timeout: 3500}, (t) ->
+  sandbox t
+  bus = signals t
+  workers = []
+  # Replace the child process so forwarded termination signals are observable.
+  spawn = ->
+    worker = make EventEmitter()
+    # Reflect the signal in the close event so the CLI can propagate termination.
+    worker.kill = (signal) -> worker.emit 'close', nothing, signal
+    workers.push worker
+    worker
+  t.mock.method processes, 'spawn', spawn
+  {applicationCommand, check} = require '../dist/commands'
+  assert.throws (-> check '.'), /No .mamba/
+  fs.writeFileSync 'app.mamba', 'share -> nothing'
+  before = process.exitCode
+  t.after -> process.exitCode = before
+  forEvery signal in ['SIGINT', 'SIGTERM']
+    child = applicationCommand 'dev', 'app.mamba'
+    assert.equal bus.emit(signal), yes
+    waitForIt child
+    assert.equal process.exitCode, (if signal is 'SIGINT' then 130 otherwise 143)
+  fs.writeFileSync 'service.mamba', """
+    share ->
+      # Report a loopback IPv6 address to exercise URL formatting.
+      start: -> {family: 'IPv6', address: '::1', port: 1}
+      # Force shutdown rejection to verify that the CLI reports failure.
+      stop: -> panic make Error 'failed'
+      # Omit registered routes so this fixture isolates lifecycle behavior.
+      routes: -> []
+      # Allow seeding to complete before simulating a shutdown problem.
+      runSeed: -> yes
+      # Represent an already running listener when the signal arrives.
+      status: -> 'listening'
+  """
+  errors = []
+  t.mock.method console, 'error', (msg) -> errors.push msg
+  waitForIt applicationCommand 'start', 'service.mamba'
+  bus.emit 'SIGTERM'
+  waitForIt timers.setImmediate()
+  assert.equal process.exitCode, 1
+  assert.match errors[0], /shutdown/
+  source = fs.readFileSync 'service.mamba', 'utf8'
+  fs.writeFileSync 'idle.mamba', source.replace('listening', 'idle')
+  waitForIt applicationCommand 'start', 'idle.mamba'
+  compiler = require 'mambascript'
+  t.mock.method compiler, 'parse', -> panic make Error 'diagnostic'
+  assert.throws (-> check 'app.mamba'), /compilation/
+  assert.match errors.at(-1), /app.mamba/
+
+# Hold a build open while another edit arrives, then stop during a failed
+# rebuild. The previous worker must receive SIGTERM even on that path.
+test 'watcher collapses simultaneous edits and drains on failed rebuild', {timeout: 5000}, (t) ->
+  sandbox t
+  bus = signals t
+  fs.mkdirSync 'app'
+  fs.writeFileSync name, '' forEvery name in ['main.mamba', 'client.mamba']
+  changed = nothing
+  # Save the file-change callback for a deterministic burst of edits.
+  watch = (path, callback) ->
+    changed = callback if path is '.'
+    # Permit cleanup of the fake watcher without a system file handle.
+    close: -> yes
+  t.mock.method fs, 'watch', watch
+  stops = 0
+  # Retain a mock worker to observe overlapping restart requests.
+  spawn = ->
+    worker = make EventEmitter()
+    worker.exitCode = nothing
+    worker.signalCode = nothing
+    # Delay completion of shutdown to exercise edits arriving during a restart.
+    worker.kill = (signal) ->
+      stops += 1
+      worker.signalCode = signal
+      worker.emit 'close'
+    worker
+  t.mock.method processes, 'spawn', spawn
+  thanos process.env.KOFU_ORIGIN
+  thanos process.env.KOFU_SESSION_KEY
+  builds = []
+  # Force the rebuild path independently of real compiler speed.
+  compile = ->
+    task = Promise.withResolvers()
+    builds.push task
+    task.promise
+  t.mock.method require('../dist/kofu'), 'build', compile
+  errors = []
+  t.mock.method console, 'error', (msg) -> errors.push msg
+  {applicationCommand} = require '../dist/commands'
+  scheduled = nothing
+  t.mock.method globalThis, 'setTimeout', (callback) -> scheduled = callback
+  starting = applicationCommand 'dev', 'main.mamba'
+  changed 'change', 'ignored.txt'
+  changed 'change', 'Home.mamba'
+  waitForIt scheduled()
+  builds[0].resolve 'build-one'
+  waitForIt starting
+  builds[1].resolve 'build-two'
+  waitForIt timers.setImmediate()
+  assert.equal stops, 1
+  changed 'change', nothing
+  rebuilding = scheduled()
+  bus.emit 'SIGTERM'
+  bus.emit 'SIGINT'
+  changed 'change', 'Home.mamba'
+  builds[2].reject make Error 'invalid'
+  waitForIt rebuilding
+  waitForIt scheduled()
+  assert.equal builds.length, 3
+  assert.match errors[0], /invalid/
+  assert.equal stops, 2
+  # An idle watcher and a successful build racing shutdown must also close.
+  idle = applicationCommand 'dev', 'main.mamba'
+  builds[3].resolve 'idle'
+  waitForIt idle
+  bus.emit 'SIGTERM'
+  waitForIt timers.setImmediate()
+  assert.equal stops, 3
+  late = applicationCommand 'dev', 'main.mamba'
+  bus.emit 'SIGTERM'
+  builds[4].resolve 'late'
+  waitForIt late
+  assert.equal stops, 3
+
+# A write failure
+# other than an existing directory must retain its original diagnostic.
+test 'scaffold defaults and filesystem errors', (t) ->
+  sandbox t
+  scaffold 'local'
+  assert.ok fs.existsSync 'local/package.json'
+  t.mock.method fs, 'mkdirSync', -> panic make Error 'unwritable'
+  assert.throws (-> scaffold 'other'), /unwritable/

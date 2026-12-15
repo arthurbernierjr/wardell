@@ -1,0 +1,54 @@
+# Render public titles. Wait for Wardell to confirm each write and fetch
+# the authoritative sort order before replacing the visible list.
+grab {Komponent} from '@codecomeup/kofu/core'
+grab {main, h1, p, form, label, input, button, ul, li} from '@codecomeup/kofu/view'
+
+# Render the loader's notes first and switch to local results after a save.
+blueprint Home inheritsFrom Komponent
+  # Give each form instance an independent draft and submission state.
+  state: -> {busy: no, error: '', notes: nothing, title: ''}
+
+  # Update the draft as the user types and clear the previous validation message.
+  change: (event) => @setState {title: event.target.value, error: ''}
+
+  # Submit once and refresh the list after success. A lost reply can still mean a saved note.
+  save: (event) =>
+    event.preventDefault()
+    title = @state.title.trim()
+    return if @state.busy or not title
+    @setState {busy: yes, error: ''}
+    attempt
+      response = waitForIt fetch '/api/notes',
+        method: 'POST'
+        headers: {'Content-Type': 'application/json'}
+        body: JSON.stringify {title}
+      unless response.ok
+        message = if response.status is 409 then 'That note already exists.' otherwise 'Could not save this note.'
+        @setState {error: message}
+        return
+      @setState {title: ''}
+      result = waitForIt fetch '/api/notes'
+      panic make Error 'Refresh failed' unless result.ok
+      notes = waitForIt result.json()
+      @setState {notes}
+    onFail
+      @setState {error: 'Refresh the page to check whether your note was saved.'}
+    regardless
+      @setState {busy: no}
+
+  # Render both the server's initial list and the browser's latest edits.
+  present: ->
+    notes = @state.notes orElse @props.data
+    main =>
+      p 'KOFU  /  WARDELL'
+      h1 'Field notes'
+      form {onsubmit: @save}, =>
+        label {for: 'title'}, 'What do you want to remember?'
+        input {id: 'title', name: 'title', required: yes, maxlength: 120, disabled: @state.busy, value: @state.title, oninput: @change}
+        button {type: 'submit', disabled: @state.busy}, if @state.busy then 'Saving…' otherwise 'Add note'
+      p {role: 'alert'}, @state.error
+      ul ->
+        forEvery note in notes
+          li {key: note.id}, note.title
+
+share {Home}

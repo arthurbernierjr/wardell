@@ -1,0 +1,87 @@
+# Shed excess HTTP work before parsing request bodies. Health endpoints
+# still run while saturated, so probes can distinguish overload from a crash.
+blueprint Unavailable inheritsFrom Error
+  # Represent a full queue or expired wait uniformly so HTTP can return 503.
+  constructor: ->
+    @message = 'Service temporarily unavailable'
+    Error.captureStackTrace this, Unavailable
+
+# End the request promptly when a slot cannot be granted.
+busy = (res) ->
+  res.set 'Retry-After', '1'
+  res.status(503).json msg: 'Service temporarily unavailable'
+
+# Count in-flight requests before body parsing, for example admission 64.
+admission = (limit) ->
+  unless Number.isSafeInteger(limit) and limit > 0
+    panic make RangeError 'maxRequests must be a positive integer'
+  active = 0
+  (req, res, next) ->
+    return busy res if active >= limit
+    active += 1
+    # A disconnected socket may emit both close and finish. Return its slot once.
+    release = ->
+      res.off 'finish', release
+      res.off 'close', release
+      active -= 1
+    res.once 'finish', release
+    res.once 'close', release
+    next()
+
+# Admit one operation per available database connection. Transfer permits
+# directly to the oldest waiter. Expired calls must never run later.
+capacity = (slots, limit, timeout) ->
+  queue = make Set()
+  stopped = no
+  active = 0
+  done = nothing
+  # Admit several standalone SQLite messages in flight, but reserve the
+  # entire worker for BEGIN through COMMIT. Never skip a queued exclusive job.
+  advance = ->
+    while queue.size
+      entry = queue.values().next().value
+      break if active + entry.cost > slots
+      queue.delete entry
+      active += entry.cost
+      clearTimeout entry.timer
+      entry.resolve()
+    done?() unless active
+  # Reserve one permit for a query or the entire capacity for exclusive work.
+  acquire = (cost) ->
+    panic make Unavailable() if stopped
+    if not queue.size and active + cost <= slots
+      active += cost
+      return
+    panic make Unavailable() if queue.size >= limit
+    make Promise (resolve, reject) ->
+      # Reject a waiting caller without ever invoking its database callback.
+      cancel = -> reject make Unavailable()
+      entry = {resolve, cancel, cost}
+      # Remove only a still-queued entry and let the next waiter take its place.
+      expire = ->
+        if queue.delete entry
+          cancel()
+          advance()
+      entry.timer = setTimeout expire, timeout
+      queue.add entry
+  # Run work under the lease. Even a rejected transaction must release all its permits.
+  use = (work, exclusive = no) ->
+    cost = if exclusive then slots otherwise 1
+    waitForIt acquire cost
+    attempt
+      waitForIt work()
+    regardless
+      active -= cost
+      advance()
+  # Stop admitting new queries, cancel waiters and wait for running owners to finish.
+  drain = ->
+    stopped = yes
+    forEvery item in Array.from queue
+      clearTimeout item.timer
+      item.cancel()
+    queue.clear()
+    return Promise.resolve() unless active
+    make Promise (resolve) -> done = resolve
+  {use, drain}
+
+share {Unavailable, busy, admission, capacity}

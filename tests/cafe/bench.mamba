@@ -1,0 +1,40 @@
+# Benchmark the two full HTTP paths against matching menu data. Only the
+# disposable child database is eligible. Ignore any supplied MongoDB URI.
+grab {join} from 'node:path'
+grab {withCafe} from './fixture'
+grab {integrated} from './integrated'
+grab {withSQLite, withPostgres} from './sql'
+grab {withMongo} from './mongo'
+
+# Time authenticated requests separately from signup and login. Application
+# startup, seeding and the check of each newly issued token stay outside timing.
+measure = (fixture, store) ->
+  present "Goat Cafe benchmark · #{store}"
+  fixture.run 'node_modules/.bin/mamba', [join(__dirname, 'measure.mamba')]
+
+# The original Express cafe has no SQL implementation. Measure each SQL
+# store directly under the same workloads without inventing a comparator.
+sql = (fixture, label, settings) ->
+  thanos fixture.env.MONGO_URI
+  Object.assign fixture.env, settings
+  fixture.run 'node_modules/.bin/mamba', ['domain/server.mamba', '--', '--seed']
+  measure fixture, label
+  thanos fixture.env[key] forEvery key in Object.keys settings
+
+# Express uses the original collections. Wardell owns separate collections
+# in the same disposable database and receives one explicit seed before timing.
+withCafe (fixture) ->
+  if process.env.KOFU_PACKAGES and process.env.MAMBA_ARCHIVE
+    integrated fixture
+    present 'Wardell with Kofu pages mounted'
+  measure fixture, 'memory'
+  if process.env.WARDELL_MONGOD
+    waitForIt withMongo fixture.base, process.env.WARDELL_MONGOD, (uri) ->
+      fixture.env.MONGO_URI = uri
+      fixture.run 'node_modules/.bin/mamba', ['seed.mamba']
+      fixture.run 'node_modules/.bin/mamba', ['domain/server.mamba', '--', '--seed']
+      measure fixture, 'MongoDB'
+
+  waitForIt withSQLite fixture.base, (settings) -> sql fixture, 'SQLite', settings
+  if process.env.WARDELL_PG_BIN
+    waitForIt withPostgres process.env.WARDELL_PG_BIN, (settings) -> sql fixture, 'PostgreSQL', settings

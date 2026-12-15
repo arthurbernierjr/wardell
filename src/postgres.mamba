@@ -1,0 +1,146 @@
+# PostgreSQL 15+ uses a pool per application. Run schema checks on a single
+# checked-out connection so BEGIN, DDL and COMMIT always share a transaction.
+grab {Unavailable} from './capacity'
+grab {digest, verify} from './sql-schema'
+
+# Fingerprint the real columns and indexes, including sort order, uniqueness,
+# partial predicates and validity. Ignore rows, counters and statistics.
+physical = (client, name) ->
+  columns = """
+    SELECT attname, atttypid, attnotnull, attcollation
+      FROM pg_attribute
+     WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped
+     ORDER BY attnum
+    """
+  indexes = """
+    SELECT pg_get_indexdef(indexrelid) AS definition, indisvalid
+      FROM pg_index WHERE indrelid = $1::regclass ORDER BY definition
+    """
+  a = waitForIt client.query columns, [name]
+  b = waitForIt client.query indexes, [name]
+  digest JSON.stringify [a.rows, b.rows]
+
+# A transaction-scoped lock serializes initial creation across app instances.
+# Never drop a table, change a column or recreate a constraint at startup.
+initialize = (client, plans) ->
+  waitForIt client.query 'BEGIN'
+  attempt
+    waitForIt client.query "SET LOCAL search_path TO pg_catalog, public"
+    waitForIt client.query 'SET LOCAL standard_conforming_strings = on'
+    waitForIt client.query "SET LOCAL lock_timeout = '5s'"
+    waitForIt client.query 'SELECT pg_advisory_xact_lock(192881, 13)'
+    waitForIt client.query 'CREATE TABLE IF NOT EXISTS public."_wardell_schema" (name TEXT PRIMARY KEY, signature TEXT NOT NULL, physical TEXT NOT NULL)'
+    forEvery plan in plans
+      result = waitForIt client.query 'SELECT signature, physical FROM public."_wardell_schema" WHERE name = $1', [plan.name]
+      if plan.old and result.rows[0]?.signature isnt plan.signature
+        waitForIt client.query "LOCK TABLE #{plan.table} IN ACCESS EXCLUSIVE MODE"
+        actual = waitForIt physical client, plan.table
+        verify plan.old, result.rows[0], actual
+        forEvery statement in plan.statements
+          waitForIt client.query statement
+        actual = waitForIt physical client, plan.table
+        update = 'UPDATE public."_wardell_schema" SET signature = $1, physical = $2 WHERE name = $3'
+        waitForIt client.query update, [plan.signature, actual, plan.name]
+      otherwise if result.rows.length
+        actual = waitForIt physical client, plan.table
+        verify plan, result.rows[0], actual
+      otherwise
+        waitForIt client.query plan.ddl
+        forEvery index in plan.indexes
+          waitForIt client.query index.sql
+        actual = waitForIt physical client, plan.table
+        sql = 'INSERT INTO public."_wardell_schema" (name, signature, physical) VALUES ($1, $2, $3)'
+        waitForIt client.query sql, [plan.name, plan.signature, actual]
+    waitForIt client.query 'COMMIT'
+  onFail issue
+    waitForIt client.query 'ROLLBACK'
+    panic issue
+
+# Idle connection failures evict that client. The next readiness check
+# borrows a fresh one. No connection string or driver diagnostic is logged.
+open = (uri, plans, limits) ->
+  attempt
+    {Pool} = require 'pg'
+  onFail issue
+    panic issue unless issue.code is 'MODULE_NOT_FOUND'
+    panic make Error 'PostgreSQL requires the optional pg driver. Install pg in the application.'
+  pool = make Pool
+    connectionString: uri
+    max: limits.poolSize
+    connectionTimeoutMillis: 5000
+    statement_timeout: 10000
+    query_timeout: 15000
+    lock_timeout: 1500
+    idle_in_transaction_session_timeout: limits.transactionMs + 5000
+  pool.on 'error', -> process.emitWarning 'Wardell lost an idle PostgreSQL connection'
+  attempt
+    attempt
+      bootstrap = waitForIt pool.connect()
+    onFail
+      panic make Error 'Could not connect to PostgreSQL. Check the database name, credentials and server.'
+    lost = no
+    # Record connection loss so a successful earlier statement cannot mask a broken lease.
+    mark = -> lost = yes
+    bootstrap.on 'error', mark
+    attempt
+      waitForIt initialize bootstrap, plans
+      panic make Unavailable() if lost
+    regardless
+      bootstrap.off 'error', mark
+      bootstrap.release lost
+  onFail startup
+    waitForIt pool.end()
+    panic startup
+  # Give repeated parameterized statements a stable name. The pg client
+  # prepares each name once per socket. Never retain values or recycle a
+  # name for another statement on a connection that might remember it.
+  names = make Map()
+  # Run a parameterized statement, decoding read rows from driver field metadata.
+  execute = (client, sql, values, read) ->
+    options = {text: sql, values}
+    # Fetch model data as ordered columns. Health probes still use the
+    # driver's normal object rows. No parameter or result enters the map.
+    options.rowMode = 'array' if read is 'columns'
+    if limits.statementLimit and values?.length
+      name = names.get sql
+      unless name or names.size >= limits.statementLimit
+        name = "wardell_#{names.size}"
+        names.set sql, name
+      options.name = name if name
+    client.query options
+
+  # A transaction must own one client for the callback's entire lifetime.
+  # Evict a broken socket even if it fails while user code awaits other work.
+  borrow = (work) ->
+    attempt
+      client = waitForIt pool.connect()
+    onFail
+      panic make Unavailable()
+    broken = no
+    # Mark an unhealthy client for disposal on return, for example after failed rollback.
+    discard = -> broken = yes
+    client.on 'error', discard
+    # Keep each statement on the leased client until the caller releases it.
+    query = (sql, values, read) ->
+      panic make Unavailable() if broken
+      attempt
+        result = waitForIt execute client, sql, values, read
+        return result if read is 'columns'
+        if read then result.rows otherwise result.rowCount
+      onFail issue
+        if broken or issue.message is 'Query read timeout' or issue.code in ['55P03', '57014', '57P01', '57P02', '57P03', 'ECONNRESET', 'EPIPE'] or issue.message.startsWith 'Connection terminated'
+          discard()
+          panic make Unavailable()
+        panic issue
+    attempt
+      waitForIt work query, discard
+    regardless
+      client.off 'error', discard
+      client.release broken
+  # Borrow a client for a standalone operation such as a menu read.
+  run = (sql, values, read) -> borrow (query) -> query sql, values, read
+  # End this pool after outstanding database work drains.
+  close = -> pool.end()
+  {run, borrow, close}
+
+share {open}

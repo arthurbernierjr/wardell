@@ -1,0 +1,37 @@
+# Copied into each installed project. All imports here must resolve through
+# the consumer's own dependencies, even with optional drivers omitted.
+grab assert from 'node:assert/strict'
+grab {application, env, router, input, reply, problem, Model, Account, Embedded} from '@codecomeup/wardell'
+grab {memory, configured, sqlite, postgres, mongo} from '@codecomeup/wardell/data'
+grab {bearer} from '@codecomeup/wardell/auth'
+grab {client} from '@codecomeup/wardell/testing'
+grab createApp from './app.mamba'
+grab Note from './models/Note.mamba'
+
+# The same database must retain the first write after all handles close.
+# Confirm the Kofu HTML also comes from persistent data after the restart.
+run = ->
+  forEvery member in [application, env, router, input.object, reply, problem, Model, Account, Embedded, memory, configured, sqlite, postgres, mongo, bearer, client]
+    assert.equal typeof member, 'function'
+  forEvery count in [1, 2]
+    app = createApp process.env
+    http = waitForIt client app
+    attempt
+      unless process.env.MONGO_URI
+        draft = app.transaction ->
+          waitForIt Note.create title: 'Temporary draft'
+          panic make Error 'Discard draft'
+        waitForIt assert.rejects draft, /Discard draft/
+      notes = waitForIt http.get('/api/notes').expect 200
+      assert.equal notes.length, count
+      if process.env.POSTGRES_URI
+        page = waitForIt http.get('/').expect 200
+        assert.ok page.includes 'Write my first Wardell route'
+        assert.ok page.includes 'Saved after restart' if count is 2
+      code = if count is 1 then 201 otherwise 409
+      waitForIt http.post('/api/notes', {title: 'Saved after restart'}).expect code
+    regardless
+      waitForIt http.close()
+  present 'PASS installed consumer'
+
+run()

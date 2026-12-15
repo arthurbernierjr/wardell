@@ -1,0 +1,9 @@
+# Preview only the generated handbook through the framework it documents.
+grab {application} from '../dist/index'
+grab {join} from 'node:path'
+app = application port: Number(process.env.PORT orElse 0)
+app.get '/', (ctx) -> ctx.response.redirect '/index.html'
+app.frontend join(__dirname, 'dist')
+address = waitForIt app.start()
+present "Wardell guide at http://127.0.0.1:#{address.port}"
+process.once 'SIGTERM', -> app.stop()

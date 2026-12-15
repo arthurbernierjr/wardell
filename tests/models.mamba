@@ -1,0 +1,206 @@
+# Exercise the actual package API. Each test defines its own blueprint family
+# so a cached schema from an earlier test cannot hide a declaration failure.
+grab Product from '../spec/goat-cafe/models/Item.mamba'
+grab {test} from 'node:test'
+grab assert from 'node:assert/strict'
+grab {application, Model, Embedded, Account} from '@codecomeup/wardell'
+
+# MambaScript copies parent statics. A child must still have its own field list.
+test 'inherit fields and indexes without changing a parent or sibling', ->
+  # Extend the shared product declaration with meal-specific metadata.
+  blueprint Meal inheritsFrom Product
+    @integer 'servings', default: 1
+  # Use another product subclass to detect fields leaking across siblings.
+  blueprint Drink inheritsFrom Product
+    @boolean 'iced', default: no
+  meal = make Meal name: 'rice', priceCents: 395
+  assert.equal meal.price(), 3.95
+  assert.equal meal.servings, 1
+  assert.ok meal.createdAt
+  assert.deepEqual Meal.schema().indexes[0].keys, {category: 1, name: 1}
+  assert.deepEqual Object.keys(Product.schema().fields), ['name', 'emoji', 'category', 'priceCents']
+  assert.deepEqual Object.keys(Drink.schema().fields), ['name', 'emoji', 'category', 'priceCents', 'iced']
+  assert.equal Meal.schema(), Meal.schema()
+  assert.throws (-> Meal.text 'late'), /sealed/
+  # Declare a later child to check that the parent schema stayed independent.
+  blueprint Other inheritsFrom Product
+    @text 'name'
+  assert.throws (-> Other.schema()), /inherited/
+
+# Editing declaration inputs or a catalog must not mutate the compiled contract.
+test 'freeze schema data, preserve compound index order and isolate app catalogs', ->
+  editable = ['price', 'title']
+  selector = paid: no
+  keys = paid: 1, updatedAt: -1
+  # Exercise compound indexes whose field order is meaningful.
+  blueprint Sale inheritsFrom Model
+    @integer 'price'
+    @text 'title'
+    @boolean 'paid'
+    @snapshot 'quote', fields: editable
+    @unique editable, where: selector
+    @index keys
+    @timestamps()
+  editable.reverse()
+  selector.paid = yes
+  keys.paid = -1
+  a = application models: [Sale]
+  b = application()
+  meta = a.models().Sale
+  assert.deepEqual b.models(), {}
+  assert.equal meta, Sale.schema()
+  assert.deepEqual meta.fields.quote.fields, ['price', 'title']
+  assert.deepEqual Object.keys(meta.indexes[0].keys), ['price', 'title']
+  assert.deepEqual meta.indexes[0].where, {paid: no}
+  assert.equal meta.indexes[1].keys.paid, 1
+  forEvery part in [a.models(), meta, meta.fields, meta.fields.quote, meta.fields.quote.fields, meta.indexes, meta.indexes[0], meta.indexes[0].keys, meta.indexes[0].where]
+    assert.ok Object.isFrozen part
+
+# A missing quantity gets one. Explicit zero is distinct and fails the write rule.
+test 'zero, false and empty input have distinct default semantics', ->
+  # Keep explicit zero and false values distinct from absent properties.
+  blueprint Count inheritsFrom Model
+    @integer 'qty', min: 1, max: 99, default: 1
+    @boolean 'open', default: yes
+    @text 'label', trim: yes, max: 4, default: ' tea '
+  assert.equal (make Count()).qty, 1
+  assert.equal (make Count()).label, 'tea'
+  row = make Count qty: 0, open: no, label: ''
+  assert.equal row.open, no
+  assert.equal row.label, ''
+  assert.equal row.qty, 0
+  assert.throws (-> row.validate()), /qty/
+  row.qty = 99
+  assert.equal row.validate(), row
+  row.qty = 100
+  assert.throws (-> row.validate()), RangeError
+  row.qty = 2
+  row.label = 'cocoa'
+  assert.throws (-> row.validate()), /label/
+  assert.throws (-> make Count qty: 1.1), /integer/
+  assert.throws (-> make Count qty: nothing), /integer/
+  assert.throws (-> make Count qty: 9007199254740992), /integer/
+  assert.throws (-> make Count open: 0), /boolean/
+  assert.throws (-> make Count label: yes), /text/
+  assert.throws (-> make Count nothing), /values/
+
+# A user's secret must stay out of ordinary response and snapshot projections.
+test 'normalize account fields and omit credentials even after assignment', ->
+  # Exercise an Account subtype with non-enumerable credentials.
+  blueprint Guest inheritsFrom Account
+    @text 'name', trim: yes
+    @email 'email', normalize: yes
+    @password 'secret'
+    @hasMany 'orders'
+  # Select a public label without copying a private credential into its snapshot.
+  blueprint Label inheritsFrom Model
+    @snapshot 'owner', fields: ['name', 'secret']
+  guest = make Guest name: ' Ava ', email: ' A@EXAMPLE.COM ', secret: 'sample'
+  assert.equal guest.secret, 'sample'
+  assert.deepEqual JSON.parse(JSON.stringify(guest)), {name: 'Ava', email: 'a@example.com'}
+  assert.deepEqual (make Label owner: guest).owner, {name: 'Ava'}
+  another = make Guest()
+  another.secret = 'sample'
+  assert.deepEqual Object.keys(another), []
+  assert.throws (-> make Guest orders: []), /Virtual/
+  assert.throws (-> make Guest admin: yes), /Unknown/
+  assert.throws (-> make Guest JSON.parse('{"__proto__":{}}')), /Unknown/
+
+# A quoted price belongs to the line. Both the new array and the snapshot
+# must survive changes to the caller's mutable source objects.
+test 'embedded rows keep their methods, frozen snapshots and independent defaults', ->
+  # Embed a price and quantity with behavior that must survive construction.
+  blueprint Row inheritsFrom Embedded
+    @integer 'qty', min: 1, default: 1
+    @snapshot 'item', fields: ['price', 'at']
+    # Calculate the line amount from the frozen unit price and current quantity.
+    total: -> @item.price * @qty
+  # Give each cart a separate array of embedded rows.
+  blueprint Cart inheritsFrom Model
+    @embedsMany 'rows', Row
+  first = make Cart()
+  second = make Cart()
+  assert.notEqual first.rows, second.rows
+  menu = price: 300, at: make Date(0), privateNote: 'hidden'
+  inputs = [{item: menu}]
+  order = make Cart rows: inputs
+  inputs.pop()
+  menu.price = 400
+  menu.at.setTime 25
+  line = order.rows[0]
+  assert.ok line areYouA Row
+  assert.ok Object.isFrozen line.item
+  assert.deepEqual line.item, {price: 300, at: '1970-01-01T00:00:00.000Z'}
+  assert.equal line.total(), 300
+  line.qty = 0
+  assert.throws (-> order.validate()), /qty/
+  assert.throws (-> make Cart rows: {}), /array/
+  assert.throws (-> make Row item: {price: {nested: 1}}), /scalar/
+
+# A fixture can supply a deterministic clock. Reading older rows preserves dates.
+test 'timestamps are opt-in and touch preserves creation time', ->
+  # Opt into managed timestamps to check creation time across touch calls.
+  blueprint Ticket inheritsFrom Model
+    @timestamps()
+  record = make Ticket createdAt: 0, updatedAt: make Date(250)
+  assert.equal record.updatedAt, '1970-01-01T00:00:00.250Z'
+  assert.equal record.touch(1000), record
+  assert.equal record.createdAt, '1970-01-01T00:00:00.000Z'
+  assert.equal record.updatedAt, '1970-01-01T00:00:01.000Z'
+  assert.throws (-> make Ticket createdAt: 'invalid'), RangeError
+  assert.throws (-> (make Model()).touch()), /timestamps/
+
+# Errors in a declaration should surface before a server binds a port.
+test 'bad declarations and method collisions fail early', ->
+  # Try bad declarations before a first successful field seals the intended name.
+  blueprint Draft inheritsFrom Model
+  assert.throws (-> Draft.text 'constructor'), /field/
+  assert.throws (-> Draft.text '_id'), /field/
+  assert.throws (-> Draft.text 'validate'), /field/
+  assert.throws (-> Draft.boolean 'ok', default: 1), /boolean/
+  assert.throws (-> Draft.integer 'qty', min: 3, max: 1), /range/
+  assert.throws (-> Draft.integer 'qty', min: 1, default: 0), /range/
+  assert.throws (-> Draft.text 'sku', trim: 1), /boolean/
+  assert.throws (-> Draft.text 'sku', tyre: yes), /Unknown/
+  assert.throws (-> Draft.snapshot 'row', fields: []), /distinct/
+  assert.throws (-> Draft.unique ['sku', 'sku']), /distinct/
+  assert.throws (-> Draft.index sku: 0), /direction/
+  assert.throws (-> Draft.embedsMany 'rows', Draft), /Embedded/
+  Draft.text 'sku'
+  assert.throws (-> Draft.integer 'sku'), /duplicate/
+  # Use the same identifier for a method and a stored field.
+  blueprint Clash inheritsFrom Model
+    @integer 'sum'
+    # This method must be rejected as shadowed when the schema is read.
+    sum: -> 0
+  assert.throws (-> Clash.schema()), /shadows/
+
+# Forward references are valid during declaration and checked on first use.
+test 'reject unknown fields, mistyped conditions and duplicate indexes', ->
+  # Reference a nonexistent field to force deferred name validation.
+  blueprint Typo inheritsFrom Model
+    @index updatedAt: -1
+  # Provide a predicate value of the wrong scalar type.
+  blueprint Filter inheritsFrom Model
+    @boolean 'paid'
+    @unique ['_id'], where: {paid: 'false'}
+  # Repeat an index definition to catch ambiguous metadata.
+  blueprint Twice inheritsFrom Model
+    @text 'slug', unique: yes
+    @unique ['slug']
+  assert.throws (-> application models: [Typo]), /updatedAt/
+  assert.throws (-> Filter.schema()), /boolean/
+  assert.throws (-> Twice.schema()), /Duplicate index/
+
+# Embedded schemas are reached only through their owning collections.
+test 'catalog rejects ambiguous roots and recursive embeddings', ->
+  # Build a recursive embedding that cannot be expanded into a finite schema.
+  blueprint Branch inheritsFrom Embedded
+  Branch.embedsMany 'branches', Branch
+  # Reach the cycle through a top-level parent rather than registering a child directly.
+  blueprint Tree inheritsFrom Model
+    @embedsMany 'branches', Branch
+  assert.throws (-> application models: [Branch]), /top-level/
+  assert.throws (-> application models: [Tree]), /Circular/
+  assert.throws (-> application models: [Account, Account]), /Duplicate/
+  assert.throws (-> application models: [{}]), /top-level/

@@ -1,0 +1,45 @@
+# Inventory named callable declarations and test cases without writing prose.
+# A nearby comment is evidence of placement only. Review its meaning separately.
+grab fs from 'node:fs'
+grab {join, relative, resolve} from 'node:path'
+
+# Walk authored sources only. A compiled copy must not double the count.
+sources = (root) ->
+  files = []
+  forEvery item in fs.readdirSync root, withFileTypes: yes
+    path = join root, item.name
+    if item.isDirectory()
+      files.push sources(path)... unless item.name in ['dist', 'node_modules', 'coverage', '.git', 'artifacts']
+    otherwise if path.endsWith '.mamba'
+      files.push path
+  files
+
+# Count top-level and nested names such as @text, constructor and add.
+# Anonymous callbacks, dynamic methods and strings are outside this simple check.
+inspect = (file) ->
+  lines = fs.readFileSync(file, 'utf8').split '\n'
+  rows = []
+  gaps = []
+  gaps.push 'header' unless lines[0].startsWith '#'
+  forEvery line, i in lines
+    declaration = line.trim().match /^(?:blueprint\s+(\w+)|(@?\w+(?:\.\w+)*)\s*[:=]\s*(?:\([^)]*\)\s*)?[-=]>|((?:it|test|describe)\b).*[-=]>)/
+    keepGoing unless declaration
+    name = declaration[1] or declaration[2] or declaration[3]
+    rows.push name
+    gaps.push "#{name}@#{i + 1}" unless lines[i - 1]?.trim().startsWith '#'
+  {rows, gaps}
+
+# Example: mamba tools/annotations.mamba src tests
+check = (folders) ->
+  total = 0
+  missingNotes = 0
+  files = folders.flatMap (path) -> sources resolve path
+  forEvery file in files
+    {rows, gaps} = inspect file
+    total += rows.length
+    missingNotes += gaps.length
+    present "#{relative process.cwd(), file} #{gaps.join ' '}" if gaps.length
+  present "#{files.length} files, #{total} declarations and cases, #{missingNotes} gaps including headers"
+  process.exitCode = 1 if missingNotes
+
+check process.argv.slice 2

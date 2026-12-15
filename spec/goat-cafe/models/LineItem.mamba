@@ -1,0 +1,13 @@
+# Each embedded line holds its own quoted menu entry, not a live relation.
+grab {Embedded} from '@codecomeup/wardell'
+
+# Keep a quantity and a price snapshot together inside the order.
+blueprint LineItem inheritsFrom Embedded
+  @integer 'qty', default: 1, min: 1, max: 99
+  @snapshot 'item', fields: ['_id', 'category', 'name', 'emoji', 'priceCents', 'createdAt', 'updatedAt']
+  @timestamps()
+
+  # subtotal returns integer cents, e.g. two 595-cent burgers give 1190.
+  subtotal: -> @qty * @item.priceCents
+
+share LineItem

@@ -1,6 +1,6 @@
-# Wardell 2.0.2
+# Wardell 2.0.3
 
-Wardell 2.0.2 pairs with MambaScript 2.0.2 and Kofu 2.0.2. Follow the [npm setup](../README.md#create-an-api) with Node 22.15 or later.
+Wardell 2.0.3 pairs with MambaScript 2.0.3 and Kofu 2.0.3. Follow the [npm setup](../README.md#create-an-api) with Node 22.15 or later.
 
 ## What you can build
 
@@ -14,7 +14,7 @@ Wardell 2.0.2 pairs with MambaScript 2.0.2 and Kofu 2.0.2. Follow the [npm setup
 
 Create a fresh project in a **new directory** and compare its package manifest, app factory and tests with yours. Keep your own models, database settings and session keys. A version number cannot tell you whether existing data matches a new schema.
 
-1. Check the local CLI with `npx --no-install wardell --version`. Expect `2.0.2`.
+1. Check the local CLI with `npx --no-install wardell --version`. Expect `2.0.3`.
 2. Run `npm run check` and `npm test`. In a full-stack project, run `npm run build` before starting a production process.
 3. Run against disposable data first. Write a record, restart the server and read it back. An in-memory app should start fresh. A persistent app should return the saved record.
 4. Check a rejected request as well as a successful one. Use [the troubleshooting guide](diagnostics.md) to trace the result.

@@ -46,7 +46,7 @@ check = ->
     errors = []
     page.on 'pageerror', (issue) -> errors.push issue.message
     waitForIt page.goto origin + 'index.html'
-    assert.equal (waitForIt page.locator('header small').innerText()), 'V2.0.2'
+    assert.equal (waitForIt page.locator('header small').innerText()), 'V2.0.3'
     # Predict a new note, a duplicate, then a rejected blank. Reset must
     # clear the simulated state rather than just changing the label.
     forEvery [button, outcome] in [['Save title','201 Created'],['Save title','409 Conflict'],['Try blank','400 Bad Request'],['Reset','1 note'],['Save title','201 Created']]

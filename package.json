@@ -1,6 +1,6 @@
 {
   "name": "@codecomeup/wardell",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "Build JSON APIs and server-rendered Kofu apps in MambaScript with model blueprints and functional controllers.",
   "publishConfig": {
     "tag": "latest",
@@ -73,7 +73,7 @@
     "bcryptjs": "^3.0.3",
     "express": "^5.3.0",
     "jsonwebtoken": "^9.0.3",
-    "mambascript": "^2.0.1"
+    "mambascript": "^2.0.3"
   },
   "optionalDependencies": {
     "mongodb": "^7.10.0",

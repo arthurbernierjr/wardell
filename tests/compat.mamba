@@ -14,7 +14,7 @@ source = join packages, 'examples/projects'
 {chromium} = require join(packages, 'server/node_modules/playwright')
 {launch, stop, freePort} = require join(packages, 'server/tests/runtime.mamba')
 archives = ['WARDELL_ARCHIVE', 'MAMBA_ARCHIVE', 'KOFU_ARCHIVE'].map (key) -> resolve process.env[key]
-generator = join packages, 'dist/registry/codecomeup-create-kofu-app-2.0.2.tgz'
+generator = join packages, 'dist/registry/codecomeup-create-kofu-app-2.0.3.tgz'
 
 # Keep test services isolated from any database or credentials in the shell.
 run = (cwd, command, args) ->

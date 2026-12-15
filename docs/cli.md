@@ -7,7 +7,7 @@ A small API is easier to learn when you can follow one request from the URL to t
 In a directory where you can create a new folder, run the following commands with Node 22.15 or newer. If you already have a folder called `my-notes`, choose another name. Wardell leaves existing folders alone.
 
 ```sh
-npx --yes @codecomeup/wardell@2.0.2 new my-notes
+npx --yes @codecomeup/wardell@2.0.3 new my-notes
 cd my-notes
 npm install
 npm run check

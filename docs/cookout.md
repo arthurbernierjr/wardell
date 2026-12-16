@@ -15,14 +15,23 @@ The database key includes all three fields. A second tap on Follow can reuse the
 
 ## Predict the result
 
-Ann follows Bob. Bob blocks Ann, then lifts the block. Will Ann appear in his followers again? Sketch the records you expect after each action. Follow this trace on paper. The notes starter has no social accounts or follow routes.
+Ann follows Bob twice. Bob blocks Ann, then lifts the block. How many times does Ann appear in his followers after each step? Draw two columns on paper for Ann’s Following and Bob’s Followers. You can work through this without accounts, credentials or a running server. The notes starter has no social routes.
 
 ## Trace the request
 
-1. Register two accounts. Use Ann’s bearer token on `POST /users/follow/bob`. The guard loads Ann’s current account. A username in the request body cannot choose a different sender.
-2. The controller resolves Bob and checks whether either person has blocked the other. If contact is allowed, it calls `Edge.findOrCreate` with the three fields.
-3. Open `GET /me` as Ann and look for Bob’s ID in `follows`. Switch tokens and look for Ann’s ID in Bob’s `followers`.
-4. Block Ann as Bob. The old follow disappears. Unblock Ann and check again. The old relationship stays gone until someone chooses to follow again.
+In native Cookout, the guard on `POST /users/follow/bob` identifies Ann from her authenticated account. A username in the body cannot change the sender. The controller looks up Bob by the username in the path. Has Ann blocked Bob? Has Bob blocked Ann? Either block stops the follow. Otherwise `Edge.findOrCreate` looks for that exact directed follow and creates it if absent.
+
+Compare your columns with the two views of `GET /me`.
+
+| Action | Ann’s Following (`follows`) | Bob’s Followers (`followers`) |
+| --- | --- | --- |
+| Ann follows Bob | Bob’s ID | Ann’s ID |
+| Ann follows Bob again | Bob’s ID once | Ann’s ID once |
+| Bob blocks Ann | Empty | Empty |
+| Bob lifts the block | Empty | Empty |
+| Ann follows Bob anew | Bob’s ID | Ann’s ID |
+
+Blocking removes the record both views were reading. Lifting the block only makes a new follow possible.
 
 ## Where the guarantee ends
 
@@ -30,12 +39,14 @@ This example uses a separate in-memory database per application. Each change to 
 
 ## Check the model in code
 
-In the [Wardell repository](https://github.com/arthurbernierjr/wardell/blob/release/tests/cookout/native.mamba), find the request to follow Bob. Compare the source and target in the next assertion with your sketch. Reversing those IDs would say Bob followed Ann.
+Open [tests/cookout/native.mamba](../tests/cookout/native.mamba) and find “Wardell owns the social graph and route table”. The assertion after the follow looks for `{kind: 'follow', source: ann.id, target: bob.id}`. Compare the IDs with your first row. Reversing them would say Bob followed Ann. This assertion checks direction only. The block and unblock rows are separate predictions.
 
-Running the integration suite also requires the Mamba Cookout checkout with its test dependencies installed. From the Wardell repository root, set `COOKOUT_DIR` to that checkout and `WARDELL_ARCHIVE` and `MAMBA_ARCHIVE` to the absolute paths of the matching package tarballs. Follow the [fixture setup](release.md), then run this command.
+## Optional fixture check
+
+If you have the integration fixture, follow [Prepare the inputs](release.md#prepare-the-inputs). From the Wardell repository root with dependencies installed, export three absolute paths in the same shell. Use `COOKOUT_DIR` for the Mamba Cookout checkout with its test dependencies installed, `WARDELL_ARCHIVE` for the Wardell 2.0.4 tarball and `MAMBA_ARCHIVE` for the matching MambaScript 2.0.4 tarball. The isolated install runs offline, so cache the dependencies first. Run the [native Cookout check](release.md#native-cookout) there.
 
 ```sh
 npm run test:cookout
 ```
 
-The native Cookout test runs the original specifications with a new setup fixture. The application uses Wardell controllers and models, Cookout’s MambaView pages and an in-memory mailer. The older [host compatibility check](release.md) still exercises the original Express application for comparison.
+The native Cookout test runs the original specifications with a new setup fixture. The application uses Wardell controllers and models, Cookout’s MambaView pages and an in-memory mailer. The separate [host compatibility check](release.md#repeat-the-application-checks) exercises the older Express application.

@@ -1,10 +1,12 @@
 # From an empty tab to a working form
 
-Open the [full-stack starter](../starter/kofu) and use View Page Source before touching the form. Search for “Write my first Wardell route”. You should find the note twice. The first copy is a list item the browser can display immediately. The second is data Kofu uses to attach behavior to that same list. That handoff is called hydration.
+Follow [Add a Kofu page](../README.md#add-a-kofu-page) through `npm run dev` in `field-notes`. Leave `SQLITE_FILE`, `POSTGRES_URI` and `MONGO_URI` unset so each restart begins in memory. If that server is already running in memory, keep using it. Pause before submitting the form.
 
 ## Try it locally
 
-Follow the [full-stack installation steps](../README.md#add-a-kofu-page) for `wardell new field-notes --kofu`. Run commands from the generated folder. The full-stack starter combines these files with the same controller, model, seed, routes and API tests as the API starter.
+Open the printed address, choose **View Page Source** and search for “Write my first Wardell route”. Find it twice. The HTML list item displays the note immediately. The script with ID `kofu-data` gives Kofu the same note so it can attach behavior to the existing list. That handoff is called hydration.
+
+Run the commands below from `field-notes`. The [full-stack starter](../starter/kofu) shares its controller, model, seed, routes and API tests with the API starter.
 
 ```text
 field-notes/
@@ -58,13 +60,34 @@ Keep model imports, secrets and database connections in Wardell. Data returned t
 
 ## Make a change
 
-Run `npm run dev`. Edit “Field notes” in `app/Home.mamba`, save and refresh after the listening message. Edit the first note in `database/seed.mamba` and try again with all database settings unset. A successful rebuild restarts the server, so an in-memory store starts over. Restore the original seed before running the tests. Two checks depend on that exact title. One looks for it in the list and the other tries to add it again. A syntax error in the Kofu page leaves the previous worker available. A startup error after compilation can still leave the app offline until corrected.
+1. With the same dev server running, change only the title in `database/seed.mamba` to “Check hydration”. Save the file.
+2. Wait for a successful rebuild and the new listening message. The restarted server seeds a fresh in-memory store. Refresh the printed address and reopen View Page Source. Can you find “Check hydration” in both the list item and `kofu-data`?
+3. Restore the exact title “Write my first Wardell route”. Save, wait for the restart and check both places again at the current address. Stop dev with Ctrl+C.
+
+Keep both checks in [tests/notes.spec.mamba](../starter/tests/notes.spec.mamba) intact. After adding “Learn Wardell”, one test expects “Write my first Wardell route” second in the sorted list. Another tries to add the original title again and expects **409**. With the edited seed that title would be available and could return **201**.
+
+A syntax error in the Kofu page leaves the previous worker available. A startup error after compilation can still leave the app offline until corrected.
 
 Wardell detects the two entries `main.mamba` and `client.mamba` together. It watches root source files and existing app, shared, routes, models, controllers and database directories. Restart development after adding a new top-level directory. The watcher does a full rebuild and restart. It supplies a local origin and temporary session key if omitted. For a persistent store use one of [SQLITE_FILE or POSTGRES_URI](sql.md) or a dedicated MONGO_URI and run `npm run seed` explicitly.
 
 ## Build and start
 
-Run `npm run check` for strict compilation and `npm test` for the API and page tests. The pretest script builds the page bundles. Run `npm run build` after your last edit. The app’s installed Kofu compiler bundles the two entries into a new directory. Wardell checks the manifest and required files before replacing `.wardell/current.json`. Keep the pointer and its selected directory together with the backend and installed dependencies. Old manual builds can be removed after all workers using them have stopped. Keep the entire build directory outside public static hosting.
+With the seed restored, run the strict check, the API and page tests, then a fresh build. The pretest script also builds the page bundles.
+
+```sh
+npm run check
+npm test
+npm run build
+```
+
+If port 3000 is free, run this command in `field-notes`. Node generates a temporary random session secret for this run. Open `http://127.0.0.1:3000` and check the restored title. Stop with Ctrl+C.
+
+```sh
+PORT=3000 KOFU_ORIGIN=http://127.0.0.1:3000 \
+KOFU_SESSION_KEY="$(node -p "require('node:crypto').randomBytes(32).toString('hex')")" npm start
+```
+
+The app’s installed Kofu compiler bundles the two entries into a new directory. Wardell checks the manifest and required files before replacing `.wardell/current.json`. Keep the pointer and its selected directory together with the backend and installed dependencies. Old manual builds can be removed after all workers using them have stopped. Keep the entire build directory outside public static hosting.
 
 For `npm start`, set KOFU_ORIGIN to your canonical HTTPS origin or an HTTP loopback origin, without a trailing slash. Set KOFU_SESSION_KEY to a separate random secret of at least 32 bytes. Kofu reads these from the process environment. For production set NODE_ENV=production, PORT and a persistent database setting as well. The starter listens on loopback. Startup reads the selected build once. Restart the listener to pick up another build.
 

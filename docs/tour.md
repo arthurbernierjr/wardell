@@ -4,7 +4,7 @@ Start with the [API starter](../README.md#create-an-api) or the [Kofu starter](.
 
 ## Learn in a generated project
 
-If you already created the [notes API](../README.md#create-an-api), open a question below. Create the file in the Test column inside `my-notes/tests` and copy the example from that page. Run `npm test` from `my-notes`. Predict what will happen when you change one condition, then run the tests again. You can try the questions in any order.
+Keep a **starter terminal** in the generated [notes API](../README.md#create-an-api). The supplied test is `my-notes/tests/notes.spec.mamba`. Each question below is optional. As you try one, create the file in the Test column inside `my-notes/tests` and copy the example from its linked page. Run `npm test` from `my-notes`. Predict what will happen when you change one condition, then run the tests again.
 
 | Question | Test | What to watch |
 | --- | --- | --- |
@@ -12,11 +12,11 @@ If you already created the [notes API](../README.md#create-an-api), open a quest
 | [Which dishes belong on the pickup list?](queries.md) | `pickup.spec.mamba` | A saved query reads fresh data after an update. |
 | [Can two open tabs lose an addition?](writes.md) | `cart.spec.mamba` | Retrying an edit works only while the same cart stays open. |
 
-The rest of this tour uses the Wardell repository for access to the cafe and framework test suites.
+Stop any starter server with Ctrl+C. Leave this terminal in `my-notes` for the SQLite exercise.
 
 ## Try the server
 
-Use Node 22.15 or later. Open a terminal outside `my-notes`. If you already have the Wardell source, enter its root directory and start at `npm ci`.
+Use Git, Node 22.15 or later and npm. Open a **checkout terminal** in the parent directory of `my-notes`. Clone Wardell beside it. If you already have the source, enter the Wardell repository root and start at `npm ci`. The `npm start` command builds the package before starting the welcome server.
 
 ```sh
 git clone --branch release https://github.com/arthurbernierjr/wardell.git
@@ -92,13 +92,14 @@ This excerpt assumes the cafe's credentials reader and bearer configuration. [Ru
 
 ## Boot a cafe
 
-The [Goat Cafe factory](../spec/goat-cafe/app.mamba) registers one menu seed and serves a browser build after its API routes. Run the following from a built checkout with no database settings to try the API in memory.
+The [Goat Cafe factory](../spec/goat-cafe/app.mamba) registers one menu seed and serves a browser build after its API routes. Stay in the **checkout terminal** at the Wardell root. If you skipped the welcome server, install with `npm ci` and run `npm run build` first. Try the API in memory.
 
 ```sh
+unset SQLITE_FILE POSTGRES_URI MONGO_URI
 NODE_ENV=development ./node_modules/.bin/mamba spec/goat-cafe/server.mamba
 ```
 
-Open `/_wardell/ready` at the printed address. The browser UI requires a client build in `public`. See [configuration, persistent setup and browser routing](boot.md) for the difference between restarting the cafe and refreshing its menu.
+Open `/_wardell/ready` at the printed address, then stop the cafe with Ctrl+C. The browser UI requires a client build in `public`. See [configuration, persistent setup and browser routing](boot.md) for the difference between restarting the cafe and refreshing its menu.
 
 ## Application API
 
@@ -128,6 +129,8 @@ Options include `host`, `port`, `ready`, `readyTimeoutMs` (default 1000) and `sh
 Use `validationStatus: 422` to send schema failures as 422. The default is 400. Malformed JSON still returns 400. JSON parsing runs before the application router and has a 100 KiB limit. Mounted apps must accept a pre-parsed JSON body. Raw-body consumers require a separate integration. Unknown routes fall through to a JSON 404 unless a mounted app or the configured frontend has already responded.
 
 ## Models
+
+In the **checkout terminal**, save this block as `item.mamba` in the built Wardell root.
 
 ```mamba
 grab {Model} from '@codecomeup/wardell'
@@ -160,7 +163,7 @@ saved = items.create name: burger.name, priceCents: burger.priceCents
 present items.find(saved._id).price()
 ```
 
-Each app has its own store. Data lasts for the life of that app in this process. See [Working with memory](memory.md) for filtering, unique indexes and guarded edits.
+Run `./node_modules/.bin/mamba --strict item.mamba` with both blocks in the file. Look for `5.95` twice, once on the original burger and once on the stored copy. Each app has its own store. Data lasts for the life of that app in this process. See [Working with memory](memory.md) for filtering, unique indexes and guarded edits.
 
 ## Read a menu
 
@@ -175,15 +178,9 @@ rows = waitForIt menu.ascending 'name'
 
 ## Choose persistent storage
 
-Try the notes starter with a local database. From the generated project directory, with other database settings unset, run the following.
+Return to the **starter terminal** in `my-notes`. With any memory server stopped, follow [Keep a note in SQLite](../starter/README.md#keep-a-note-in-sqlite) in Notes API. Use that shell as terminal one and a separate shell for curl. After the restart, compare the saved note’s ID. Stop dev and run `unset SQLITE_FILE` in the starter terminal before leaving it.
 
-```sh
-export SQLITE_FILE="$PWD/notes.sqlite"
-npm run seed
-npm run dev
-```
-
-Add a note, restart the server, and read the list again. Your note should still be there. Switch to PostgreSQL 15+ by unsetting SQLITE_FILE and setting POSTGRES_URI to a connection URL that names a dedicated database. Seed the new store separately. Wardell does not copy data between databases.
+To try PostgreSQL 15+ separately, set only `POSTGRES_URI` to a connection URL that names a dedicated database. Seed the new store separately. Wardell does not copy data between databases.
 
 The same model code works with `sqlite(filename)`, `postgres(uri)` and `mongo(uri)` from `@codecomeup/wardell/data`. The starters and Goat Cafe call `configured(env(settings))` to select one. Keep the optional pg driver installed for PostgreSQL. SQLite runs its built-in driver on a worker thread. See [SQL setup, transactions and additive migrations](sql.md).
 
@@ -193,7 +190,7 @@ Use `mongo(process.env.MONGO_URI)` in place of `memory()` and await collection o
 
 ## Test a route
 
-`@codecomeup/wardell/testing` starts an idle app on a free loopback port. Save the example as `ticket.spec.mamba` and run `./node_modules/.bin/mamba --strict ticket.spec.mamba` after building the package.
+Switch back to the **checkout terminal** in the built Wardell root with database settings unset. Save this standalone test there as `ticket.spec.mamba` and run `./node_modules/.bin/mamba --strict ticket.spec.mamba`. `@codecomeup/wardell/testing` starts an idle app on a free loopback port.
 
 ```mamba
 grab {test} from 'node:test'
@@ -215,9 +212,11 @@ test 'a kitchen ticket needs a whole number of burgers', (t) ->
   assert.equal ticket.totalCents, 1190
 ```
 
-One request can be inspected several times without repeating a write. Use `.status()` for competing checkouts and `.response()` for headers and body. The [testing guide](testing.md) follows two signed-in customers through the [Goat Cafe tests](../spec/goat-cafe/tests/cafe.spec.mamba).
+The test expects **400** for 1.5 burgers and **201** for two burgers at **1190 cents** total. One request can be inspected several times without repeating a write. Use `.status()` for competing checkouts and `.response()` for headers and body. The [testing guide](testing.md) follows two signed-in customers through the [Goat Cafe tests](../spec/goat-cafe/tests/cafe.spec.mamba).
 
 ## Verify
+
+These optional framework checks run in the **checkout terminal** at the built Wardell root. The starter’s `npm test` runs its own tests in `my-notes`. Before any command that needs a fixture, follow [Package checks](release.md#prepare-the-inputs) to prepare its inputs.
 
 - `npm test` builds the package, compares both MambaScript parsers, and runs the framework tests and native Goat Cafe scenarios in memory. These cover startup, frontend routing, authentication, request validation, models, relationships, projections, storage and the HTTP lifecycle.
 - `npm run test:cli` checks scaffolding, startup, route inspection, strict checks, test isolation, seeding and development reloads. Run it after building.

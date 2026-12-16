@@ -19,6 +19,6 @@ routes = [
     route 'orders/:id', Pending
   ]
 ]
-# Pass the request context to the same route definitions used by the browser.
+# Serve the public route tree until the browser can check the session.
 pages = (context) -> serve {routes, context}
 share {pages}

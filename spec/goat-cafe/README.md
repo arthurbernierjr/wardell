@@ -27,21 +27,21 @@ The current reference client calls all ten endpoints below. Every success is JSO
 
 ## Framework interfaces
 
-| Interface | What the consumer needs | Phase |
-| --- | --- | --- |
-| `router`, HTTP verbs, `authenticated` | Prefixes, groups and controllers are available. Protected routes use the [native bearer guard](../../docs/auth.md) or existing identity middleware. | 2, 8 |
-| `Model`, `Embedded`, `Account` | Blueprints, typed fields, defaults, index metadata, timestamps and instance methods work. Account registration and authentication are available. | 3, 8 |
-| `memory`, `mongo`, `sqlite`, `postgres` | Isolated adapter bindings, connection lifecycle, seeding, canonical string IDs and revisions | 4–5, 13 |
-| `find`, `where`, `findOne`, `latest`, `ascending`, `upsert` | Consistent sorting, lookup and update semantics | 4–5 |
-| `findOrCreate`, `revise` | Atomic open-cart creation and guarded changes to persisted data | 4–5 |
-| `withRelation`, `select`, `belongsTo`, `hasMany`, `embedsMany`, `snapshot` | Hydrate instances with methods, preserve line IDs and historical prices, [load requested relations and select public fields](../../docs/relations.md) | 6 |
-| `input`, `ctx.body`, `ctx.param` | [Body and parameter readers](../../docs/input.md) check fields at runtime and reject extra keys before controller writes. | 7 |
-| `bearer`, `ctx.user`, `ctx.auth` | Load the verified account. Preserve the current 24-hour token with public user, iat and exp. | 8 |
-| `env`, `app.seed`, `app.runSeed`, `app.frontend` | Explicit configuration and a non-API fallback for a built client | 9 |
-| `client`, `bearer`, `expect`, `status`, `response`, `close` | Independent guest and customer views in the [application tests](tests/cafe.spec.mamba) | 10 |
-| `wardell`, `app.kofu` | Build and serve the Kofu client alongside the same ten API endpoints | 11–12 |
-| SQL transactions and recovery | [Interrupt a price change](../../tests/production.mamba) and check the unchanged menu after a database restart | 13–14 |
-| Installed package | Test this entire app against the packed Wardell distribution | 15 |
+| Interface | What the consumer needs |
+| --- | --- |
+| `router`, HTTP verbs, `authenticated` | Prefixes, groups and controllers are available. Protected routes use the [native bearer guard](../../docs/auth.md) or existing identity middleware. |
+| `Model`, `Embedded`, `Account` | Blueprints, typed fields, defaults, index metadata, timestamps and instance methods work. Account registration and authentication are available. |
+| `memory`, `mongo`, `sqlite`, `postgres` | Isolated adapter bindings, connection lifecycle, seeding, canonical string IDs and revisions |
+| `find`, `where`, `findOne`, `latest`, `ascending`, `upsert` | Consistent sorting, lookup and update semantics |
+| `findOrCreate`, `revise` | Atomic open-cart creation and guarded changes to persisted data |
+| `withRelation`, `select`, `belongsTo`, `hasMany`, `embedsMany`, `snapshot` | Hydrate instances with methods, preserve line IDs and historical prices, [load requested relations and select public fields](../../docs/relations.md) |
+| `input`, `ctx.body`, `ctx.param` | [Body and parameter readers](../../docs/input.md) check fields at runtime and reject extra keys before controller writes. |
+| `bearer`, `ctx.user`, `ctx.auth` | Load the verified account. Preserve the current 24-hour token with public user, iat and exp. |
+| `env`, `app.seed`, `app.runSeed`, `app.frontend` | Explicit configuration and a non-API fallback for a built client |
+| `client`, `bearer`, `expect`, `status`, `response`, `close` | Independent guest and customer views in the [application tests](tests/cafe.spec.mamba) |
+| `wardell`, `app.kofu` | Build and serve the Kofu client alongside the same ten API endpoints |
+| SQL transactions and recovery | [Interrupt a price change](../../tests/production.mamba) and check the unchanged menu after a database restart |
+| Installed package | Test this entire app against the packed Wardell distribution |
 
 ## Model ownership and concurrency
 

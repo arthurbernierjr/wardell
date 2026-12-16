@@ -25,7 +25,7 @@ You should see one line. The letters in the ID are now lowercase and the zero su
 {"itemId":"abcdef0123456789abcdef01","newQty":0}
 ```
 
-Try the string `'0'` or add `priceCents: 1` to the call. You can inspect the failure outside HTTP, too.
+Keep that call as written. Append this handler to `edit.mamba` and run the file again. Make further changes inside `attempt`, one at a time.
 
 ```mamba
 attempt
@@ -35,6 +35,8 @@ onFail issue
 ```
 
 Both fields need attention. The direct call reports `input.itemId` and `input.newQty`. Inside a controller the paths start with `body` or `params` so a client can locate the bad values.
+
+For a separate check, replace only the indented call inside `attempt` with `quantity itemId: 'ABCDEF0123456789ABCDEF01', newQty: 0, priceCents: 1`. The ID and quantity now pass. What does the reader report about the extra key?
 
 ## Put the read ahead of the write
 

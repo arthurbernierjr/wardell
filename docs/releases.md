@@ -10,6 +10,15 @@ Wardell 2.0.4 pairs with MambaScript 2.0.4 and Kofu 2.0.4. Follow the [npm setup
 
 **A host for an existing application.** [Todo](todo.md) keeps Kofu’s session and action handling. [Mamba Cookout](cookout.md) shows how to move from mounting an existing application to taking ownership of its data. The [application guide](applications.md) explains the difference between those checks and the 99 numbered projects.
 
+## Which combinations do the package checks cover?
+
+[The installed-package checks](../tests/installed.mamba) use `WARDELL_ARCHIVE` and `MAMBA_ARCHIVE` to install the notes API offline and test it with SQLite, omitting optional database drivers. Your settings determine which additional checks run.
+
+- Set `WARDELL_MONGOD` to include the notes API with MongoDB.
+- Set `WARDELL_PG_BIN` and supply `KOFU_ARCHIVE` to include the full-stack Kofu starter with PostgreSQL.
+
+The separate [café matrix](acceptance.md) compares the café applications across clients and stores.
+
 ## Coming from the 0.1.0 preview
 
 Create a fresh project in a **new directory** and compare its package manifest, app factory and tests with yours. Keep your own models, database settings and session keys. A version number cannot tell you whether existing data matches a new schema.

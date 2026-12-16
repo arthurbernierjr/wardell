@@ -97,6 +97,8 @@ Bodies are buffered. JSON and +json responses become values, text types become s
 
 ## Run the entire cafe contract
 
+Switch to the Wardell checkout root. Follow [the acceptance setup](acceptance.md#run-the-cafe-tests-without-a-browser) to install dependencies and build Wardell.
+
 - `npm run test:cafe-spec` runs seven scenarios against fresh memory cafes. They include the $13.85 receipt, customer isolation, sign-in, menu lookup, validation, quantity removal and concurrent writes.
 - `npm run test:sql` runs the same seven scenarios on fresh SQLite files and on disposable PostgreSQL databases when WARDELL_PG_BIN is set. [SQL setup](sql.md) explains the test inputs.
 - `npm run test:mongo` runs the same scenarios on disposable MongoDB databases before the storage and restart checks. Set WARDELL_MONGOD to a local mongod executable. The harness supplies the temporary port and explicitly seeds each cafe. It ignores inherited MONGO_URI.

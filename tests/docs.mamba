@@ -95,7 +95,7 @@ exercise = ->
       command = join root, 'node_modules/.bin/mamba'
       execFileSync(process.execPath, [command, '--strict', file], {cwd, encoding: 'utf8', timeout: 20000}).trim()
     assert.equal run('boot'), 'development\n3000'
-    assert.equal run('memory'), '1\ntrue'
+    assert.equal run('memory'), '1\ntrue\n1 0'
     assert.deepEqual JSON.parse(run 'input'), {itemId: 'abcdef0123456789abcdef01', newQty: 0}
     assert.match run('models'), /^595\n/
     assert.match run('relations'), /Sandwiches/

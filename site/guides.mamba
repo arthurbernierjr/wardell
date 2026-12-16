@@ -69,6 +69,6 @@ introductions =
   diagnostics: 'Use the request, the status code and the response body to narrow down a failed save.'
   release: 'Pack Wardell and install it in a separate project to catch missing files and accidental dependencies on the source checkout.'
   reference: 'Look up the calls that build an app, register routes, store records and test responses.'
-  releases: 'Check the version you have installed and see which starter and database combinations were exercised for this release.'
+  releases: 'Check your installed version and see which starter and database combinations the package checks cover.'
 
 share {sections, introductions}

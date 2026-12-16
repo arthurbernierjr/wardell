@@ -30,12 +30,17 @@ POST    /api/notes  no auth group
 
 “No auth group” means the route was declared outside Wardell’s authenticated group. A custom guard can still require a token. Check the middleware before assuming access.
 
-The root tells you where the list lives. Open the printed address and visit `/api/notes`. With database settings unset, the server creates a memory store and inserts one note, “Write my first Wardell route”. Copy the address into a second terminal. In this example, `origin` holds that address without a trailing slash.
+The root tells you where the list lives. Open the printed address and visit `/api/notes`. With database settings unset, the server creates a memory store and inserts one note, “Write my first Wardell route”. In a second terminal, run the first block below and paste the printed address at the prompt. Repeat this step with the new address after each restart. The last line removes a trailing slash if there is one.
 
 ```sh
 { printf 'Paste the server address and press Enter: '
 read -r origin
 origin=${origin%/}; }
+```
+
+Once the prompt returns, send the two requests.
+
+```sh
 curl -i -X POST "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
 curl "$origin/api/notes"
 ```
@@ -47,7 +52,11 @@ The first request returns HTTP 201 and the note's ID and title. The second lists
 3. [The model](../starter/models/Note.mamba) declares a unique title. Two requests cannot create two notes with the same title.
 4. [The tests](../starter/tests/notes.spec.mamba) check what was saved by reading the list again.
 
-Try changing the seed title and saving the file during `npm run dev`. The development process restarts when a loaded module changes. Visit the newly printed address. A new memory store contains the edited title but loses the note you just posted. Restore the seed title before running `npm test`. To keep a different title, change both the expected list and the duplicate request in `tests/notes.spec.mamba`. Keep the expected list in alphabetical order.
+In [database/seed.mamba](../starter/database/seed.mamba), try changing the title to “Write a new route” during `npm run dev`. Saving the file restarts the server. Visit `/api/notes` at the newly printed address. A fresh memory store contains the edited seed and loses the note you just posted.
+
+Two checks in [tests/notes.spec.mamba](../starter/tests/notes.spec.mamba) depend on the original title. The first test expects “Learn Wardell” followed by “Write my first Wardell route” in alphabetical order. It also checks that the first ID belongs to the note it just created. The second test starts fresh and posts “Write my first Wardell route” to check for a 409.
+
+Restore the original seed, stop the dev server with Ctrl+C and run `npm test`. If you keep “Write a new route”, update both the expected list and the duplicate request. “Learn Wardell” still sorts first.
 
 ## Choose a command
 

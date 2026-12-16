@@ -15,7 +15,9 @@ blueprint Cart inheritsFrom Model
   @unique ['user'], where: {paid: no}
   @timestamps()
 
-app = application database: memory(), models: [Cart]
+database = memory()
+app = application {database, models: [Cart]}
+other = application {database, models: [Cart]}
 
 app.run ->
   open = user: 'ada', paid: no
@@ -26,9 +28,11 @@ app.run ->
   updated = Cart.revise first, addOne, guard: open, retries: 1
   present updated.qty
   present Cart.findOne(open)._id is first._id
+
+present app.collection(Cart).all().length, other.collection(Cart).all().length
 ```
 
-The program prints `1` and `true`. Change the guard to `{user: 'someone else', paid: no}` and the edit fails with a 409 conflict. Try closing the first cart and calling `Cart.findOrCreate open` again. The new cart has a different ID.
+The first two lines print `1` and `true`. The quantity changed and the cart kept its ID. The last line prints `1 0`. Both applications use the same memory descriptor and model, but only `app` has a cart. Change the guard to `{user: 'someone else', paid: no}` and the edit fails with a 409 conflict. Try closing the first cart and calling `Cart.findOrCreate open` again. The new cart has a different ID.
 
 ## Where the data lives
 
@@ -68,4 +72,4 @@ The guarantee covers one record in one application process. There are no cross-r
 
 ## Follow a real order
 
-Read the [menu seed](../spec/goat-cafe/database/seed.mamba), then the [cart service](../spec/goat-cafe/services/Cart.mamba). The first addition saves a price snapshot. A repeat addition increments the existing line. The [receipt](../spec/goat-cafe/views/receipt.mamba) adds integer cents from those lines before converting to dollars. Run `npm run build` and `npm run test:memory` to see those rules tested without a database server.
+Read the [menu seed](../spec/goat-cafe/database/seed.mamba), then the [cart service](../spec/goat-cafe/services/Cart.mamba). The first addition saves a price snapshot. A repeat addition increments the existing line. The [receipt](../spec/goat-cafe/views/receipt.mamba) adds integer cents from those lines before converting to dollars. From the Wardell checkout root, run `npm run build` and `npm run test:memory` to see those rules tested without a database server.

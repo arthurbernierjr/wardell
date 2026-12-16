@@ -1,4 +1,4 @@
-# Run from the cafe root. Use --seed for explicit database setup without HTTP.
+# Run from the built Wardell checkout root. Use --seed for explicit database setup without HTTP.
 grab createCafe from './app.mamba'
 
 # Open the configured cafe and attach shutdown handling only in the executable.

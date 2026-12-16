@@ -73,6 +73,100 @@ layout = (id, title, body) ->
   </body></html>
   """
 
+# Notes use the same relative links as the guides. Each linked source passes
+# through the regular-file check below, including both menu modules.
+sourceNotes =
+  'spec/goat-cafe/controllers/menu.mamba': '''
+    Compare `index` with `show`. The list loads the category relation, then `listed`
+    builds a category object. A detail request reads the item directly, so `detail`
+    keeps the category ID. Follow both functions in [views/menu.mamba](../views/menu.mamba).
+    '''
+  'spec/goat-cafe/database/seed.mamba': '''
+    Open [database/menu.mamba](menu.mamba) to see the seven groups and 22 dishes.
+    Sandwiches has sort rank 10. In `['Hamburger', '🍔', 595]`, the last number is
+    the price in cents. Follow `priceCents` from the inner loop to `Item.upsert`.
+    '''
+  'spec/goat-cafe/models/User.mamba': '''
+    `@password` keeps the field out of ordinary JSON. In the [registration handler](../controllers/accounts.mamba#register),
+    `ctx.body registration` validates the submitted fields. `User.register` inherits
+    the hashing step from `Account`. Login checks the credentials with `User.authenticate`.
+    '''
+  'spec/goat-cafe/server.mamba': '''
+    Follow the install and build steps in [Start a disposable cafe](../../docs/boot.md#start-a-disposable-cafe).
+    To try this entry directly, stop any earlier launch with Ctrl+C. From the built Wardell
+    checkout root, use a shell with `MONGO_URI`, `SQLITE_FILE`, `POSTGRES_URI` and `SECRET` unset.
+    Run `NODE_ENV=development ./node_modules/.bin/mamba spec/goat-cafe/server.mamba`.
+
+    Look for “Goat Cafe menu ready.” and the listening address. Open `/_wardell/ready`
+    at that address and check for `{"ready":true}`. Press Ctrl+C to stop.
+    The separate `--seed` mode loads the menu and exits without starting HTTP.
+    '''
+  'spec/goat-cafe/views/receipt.mamba': '''
+    `printLine` passes the stored `line.item` to `menuItem` in [views/menu.mamba](menu.mamba).
+    There `dollars` divides the saved cents by 100. A 595-cent quote becomes the number
+    `5.95` in `lineItems[0].item.price`. The public item omits `priceCents`.
+    Five burgers at that quote still total `29.75` after a menu price change.
+    '''
+  'starter/kofu/app.mamba': '''
+    [Generate Field notes](../../README.md#add-a-kofu-page) with `--kofu`. The generator
+    combines this template with the shared starter files at the project root. Open
+    `field-notes/app.mamba`. Its `models`, `routes`, `controllers` and `database`
+    folders sit beside it, so each relative import starts there.
+    '''
+  'starter/models/Note.mamba': '''
+    In the [notes controller](../controllers/notes.mamba), `input.text trim: yes`
+    removes the spaces around `'  Learn Wardell  '` before `Note.create`. The model
+    declares a plain text title and checks the supplied value for uniqueness.
+    A direct model write skips that controller step.
+    '''
+  'starter/tests/notes.spec.mamba': '''
+    Each test opens a fresh app with [the seed title](../database/seed.mamba).
+    The first expects “Learn Wardell” before “Write my first Wardell route” and
+    checks the ID at index zero. The second posts the original seed title and expects 409.
+
+    In [Make a change](../../docs/kofu.md#make-a-change), “Check hydration” sorts
+    before “Learn Wardell” and frees the original title. Restore “Write my first Wardell route”
+    in the seed, stop the dev server and run `npm test` with both checks intact.
+    '''
+  'tests/cafe/contract.mamba': '''
+    `journey` checks the ten routes over HTTP. The later Wardell checks load
+    `domain/models` in the [disposable application](../../docs/acceptance.md#run-from-a-clean-checkout)
+    and inspect the User, Order and Item collections.
+
+    The open order holds three cupcakes totaling 285 cents. The paid order keeps
+    a 595-cent burger quote even when the live price rises to 800. The test restores
+    the live price to 595 before the next browser run.
+    '''
+  'tests/cafe/kofu/client.mamba': '''
+    This browser entry needs the temporary application assembled by `tests/cafe/integrated.mamba`.
+    It copies the utilities, extracts `routes` and `Shell` from the Kofu café client into
+    `app/kofu/routes.mamba` and writes the combined `app/style.css`. The imports below
+    resolve beside the assembled entry.
+
+    Follow [the acceptance setup](../../../docs/acceptance.md#run-from-a-clean-checkout)
+    for the prepared Goat Cafe checkout and Chromium. Native Kofu also needs `KOFU_PACKAGES`
+    with the Kofu archive, `MAMBA_ARCHIVE` and cached dependencies for offline installation.
+    '''
+  'tests/cafe/kofu/main.mamba': '''
+    The server renders a public route tree. Inside `Shell`, guests see `Auth` at `/`.
+    At `/orders`, `/orders/new` and `/orders/:id`, `Pending` shows “Checking your session…”
+    without sending customer data.
+
+    The [browser entry](client.mamba) adopts the public markup for a guest at `/`.
+    For a known user or a non-root path it removes `kofu-data` before hydration,
+    so the browser’s own routes and guards can check the session.
+    '''
+
+directoryNotes =
+  'accounts.mamba': 'Registers users, signs them in and reports token expiry.'
+  'menu.mamba': 'Lists dishes and looks up a single item.'
+  'orders.mamba': 'Manages the cart, checkout and order history.'
+  'Category.mamba': 'Groups dishes and sets their section’s display order.'
+  'User.mamba': 'Connects a customer account to its orders.'
+  'Item.mamba': 'Stores the live menu price in priceCents.'
+  'LineItem.mamba': 'Keeps the quantity and an embedded snapshot of the quoted item price.'
+  'Order.mamba': 'The open cart becomes a paid receipt with the same ID at checkout.'
+
 # Make source links useful in a static build. Only include ordinary MambaScript
 # files within the checkout. Escape their contents instead of evaluating them.
 example = (file) ->
@@ -83,7 +177,11 @@ example = (file) ->
     panic make Error "Expected a regular source file #{file}"
   name = 'source-' + file.replaceAll('/', '-') + '.html'
   title = path.basename file
-  body = "<h1>#{title}</h1><p>#{escape file}</p><pre><code>#{escape read file}</code></pre>"
+  intro = if sourceNotes[file]? then markup(file, sourceNotes[file]) otherwise ''
+  listing = escape read file
+  if file is 'spec/goat-cafe/controllers/accounts.mamba'
+    listing = listing.replace 'register = (ctx)', "<span id='register'>register = (ctx)</span>"
+  body = "<h1>#{title}</h1><p>#{escape file}</p>#{intro}<pre><code>#{listing}</code></pre>"
   write name, layout('source', title, body)
   name
 
@@ -99,12 +197,23 @@ link = (file, href) ->
       url = 'directory-' + path.basename(target) + '.html'
       entries = []
       forEvery name in fs.readdirSync(path.join(root, target)) when name.endsWith '.mamba'
-        entries.push "<p><a href='#{example target + '/' + name}'>#{name}</a></p>"
+        entries.push "<p><a href='#{example target + '/' + name}'>#{escape name}</a> — #{escape directoryNotes[name]}</p>"
+      if target is 'spec/goat-cafe/controllers'
+        routes = example 'spec/goat-cafe/routes/api.mamba'
+        entries.push "<p>In the <a href='#{routes}'>route table</a>, two public POSTs precede eight authenticated routes. Trace the first protected request, <code>GET /api/users/check-token</code>, to <code>accounts.expiration</code>.</p>"
+      otherwise
+        contract = example 'tests/cafe/contract.mamba'
+        entries.push "<p>In the <a href='#{contract}'>price change test</a>, the live price rises to 800 cents. Which model keeps the original 595-cent quote?</p>"
       write url, layout('source', target, "<h1>#{target}</h1>" + entries.join(''))
     otherwise
       url = example target
     urls.set target, url
   if anchor then url + '#' + anchor otherwise url
+
+# Resolve guide and listing links relative to their source file.
+markup = (file, source) ->
+  html = marked.parse source
+  html.replace /href="([^"]+)"/g, (full, href) -> "href='#{link file, href}'"
 
 # Stable heading IDs keep the reference deep-linkable from starter guides.
 heading = (full, level, title) ->
@@ -142,8 +251,20 @@ practice = """
 render = (guide, index) ->
   [id, label, file] = guide
   source = read file
-  html = marked.parse source
-  html = html.replace /href="([^"]+)"/g, (full, href) -> "href='#{link file, href}'"
+  if id is 'field-notes'
+    source = source.replace '# Field notes', '''
+      # Field notes
+
+      Follow [Add a Kofu page](../../README.md#add-a-kofu-page) or run these commands
+      from a parent directory where `field-notes` doesn’t exist. Leave database settings
+      unset to try the app in memory.
+
+      ```sh
+      npx --yes @codecomeup/wardell@2.0.4 new field-notes --kofu
+      cd field-notes
+      ```
+      '''
+  html = markup file, source
   html = html.replace /<h([2-4])>(.*?)<\/h[2-4]>/g, heading
   # Code above the first section belongs to the page itself.
   indexSection id + '.html', label, html.split('<h2 id=')[0]

@@ -26,7 +26,13 @@ present app.routes()
 present waitForIt app.start()
 ```
 
-Try `GET /api/shops/main/items/42?extra=pickle&extra=onion`. The response is `{"name":"Hamburger","shop":"main","extras":["pickle","onion"]}`. Change 42 to 43 and you get HTTP 404 with `{"msg":"Item not found"}`. The fixed ID illustrates dispatch. The [Goat Cafe menu controller](../spec/goat-cafe/controllers/menu.mamba) looks up real records.
+Read `address` and `port` from the printed object. The example below uses `127.0.0.1` and port `3456`. Replace `3456` with your port and run this in another terminal. Keep the quotes so the shell sends both values.
+
+```sh
+curl 'http://127.0.0.1:3456/api/shops/main/items/42?extra=pickle&extra=onion'
+```
+
+The response is `{"name":"Hamburger","shop":"main","extras":["pickle","onion"]}`. Change 42 to 43 and you get HTTP 404 with `{"msg":"Item not found"}`. The fixed ID illustrates dispatch. The [Goat Cafe menu controller](../spec/goat-cafe/controllers/menu.mamba) looks up real records.
 
 ## Define the table before starting
 
@@ -61,6 +67,8 @@ Middleware receives `(req, res, next)`. Call `next()` to continue, or send a res
 Use [Wardell input readers](input.md) to check a JSON body or URL parameter before invoking a service. For a custom rule, pass a function to `ctx.param 'id', readId` or `ctx.body readOrder` to transform input. The reader decides what to accept and can raise a public problem. Passing `Number` alone can yield NaN. See [cart edits](../spec/goat-cafe/controllers/orders.mamba) for a reader that checks the ID before accessing storage.
 
 ## Expose only the actions you mean to support
+
+This separate excerpt needs a `menu` controller with `index` and `show` handlers.
 
 ```mamba
 api.resources '/items', {index: menu.index, show: menu.show}

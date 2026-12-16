@@ -1,4 +1,4 @@
-# The account blueprint describes public data and a private password. Wardell handles hashing and verification.
+# @password keeps the field out of ordinary JSON. User.register hashes the submitted password.
 grab {Account} from '@codecomeup/wardell'
 
 # Associate customer credentials with their own order history.

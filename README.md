@@ -17,16 +17,23 @@ npm test
 npm run dev
 ```
 
-Open the printed address and visit `/api/notes`. Expect a list with one note titled **Write my first Wardell route**. In another terminal, set `origin` to that address without a trailing slash. Run these commands in a POSIX shell. Paste the address at the prompt, then run the last line a second time.
+Open the printed address and visit `/api/notes`. Expect a list with one note titled **Write my first Wardell route**. In a second terminal, run this block in a POSIX shell. Paste the printed address at the prompt. The last line removes a trailing slash. Repeat this step with the new address after every server restart.
 
 ```sh
 { printf 'Paste the server address and press Enter: '
 read -r origin
 origin=${origin%/}; }
-curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
 ```
 
-The first request returns **201** and a note. The second returns **409**. Follow the request from the [route](starter/routes/api.mamba) through the [controller](starter/controllers/notes.mamba) to the [unique title rule](starter/models/Note.mamba). Try a blank title next. The input reader should reject it with **400** before anything reaches storage.
+When the shell prompt returns, send these three requests in order.
+
+```sh
+curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
+curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"Learn Wardell"}'
+curl -i "$origin/api/notes" -H 'Content-Type: application/json' -d '{"title":"  "}'
+```
+
+The first request returns **201** and a note. The second returns **409**. Follow the request from the [route](starter/routes/api.mamba) through the [controller](starter/controllers/notes.mamba) to the [unique title rule](starter/models/Note.mamba). The third request sends a blank title. The input reader rejects it with **400** before anything reaches storage.
 
 ### Write a route
 

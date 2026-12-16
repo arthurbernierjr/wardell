@@ -1,5 +1,5 @@
-# Black-box contract for all ten routes. Keep this independent of the controllers,
-# database driver, model helpers and client libraries used by the reference app.
+# The journey function checks all ten routes over HTTP. The Wardell checks
+# that follow also inspect stored records in the disposable application.
 grab assert from 'node:assert/strict'
 grab {randomUUID} from 'node:crypto'
 grab {withBackend, listen} from './transport'
